@@ -7,6 +7,9 @@ import type { WorkerAssignmentSummary, WorkerRolePreset } from './session.js';
  */
 const CONTEXT_HEADING = 'Shared context for every worker in this run:';
 const TASK_HEADING = '\n\nYour task:\n';
+const CONTEXT_HEADING_RE = /^Shared context for every worker in this run:\r?\n/;
+const TASK_HEADING_RE = /(?:\r?\n){2}Your task:\r?\n/g;
+const ROLE_SEPARATOR_RE = /^(?:\r?\n){2}/;
 
 // The shared context has its own budget; it does not reduce any individual task.
 export const MAX_CONTEXT_CHARS = 4000;
@@ -31,8 +34,24 @@ const longestPrefix = Math.max(...Object.values(WORKER_ROLE_BRIEF_PREFIX).map(pr
 export const MAX_SAVED_WORKER_BRIEF = Math.max(8200,
   CONTEXT_PREFIX.length + MAX_CONTEXT_CHARS + TASK_HEADING.length + longestPrefix + ROLE_SEPARATOR.length + MAX_TASK_CHARS);
 
+function roleBriefPrefixes(preset: unknown): string[] {
+  if (typeof preset !== 'string' || !Object.hasOwn(WORKER_ROLE_BRIEF_PREFIX, preset)) return [];
+  const key = preset as keyof typeof WORKER_ROLE_BRIEF_PREFIX;
+  const prefixes: string[] = [WORKER_ROLE_BRIEF_PREFIX[key]];
+  if (key === 'explorer') prefixes.push(LEGACY_EXPLORER_PREFIX);
+  if (key === 'test-runner') prefixes.push(LEGACY_TEST_RUNNER_PREFIX);
+  return prefixes;
+}
+
+function hasGeneratedRolePrefix(text: string, prefixes: readonly string[]): boolean {
+  return prefixes.some(prefix => text.startsWith(prefix) && ROLE_SEPARATOR_RE.test(text.slice(prefix.length)));
+}
+
 export function workerBrief(context: string, task: string, preset: WorkerRolePreset = 'general'): string {
-  const own = preset === 'general' ? task : WORKER_ROLE_BRIEF_PREFIX[preset] + ROLE_SEPARATOR + task;
+  const prefix = typeof preset === 'string' && Object.hasOwn(WORKER_ROLE_BRIEF_PREFIX, preset)
+    ? WORKER_ROLE_BRIEF_PREFIX[preset as keyof typeof WORKER_ROLE_BRIEF_PREFIX]
+    : undefined;
+  const own = prefix ? prefix + ROLE_SEPARATOR + task : task;
   return context ? `${CONTEXT_PREFIX}${context}${TASK_HEADING}${own}` : own;
 }
 
@@ -43,31 +62,25 @@ export function workerAssignmentTask(assignment: Pick<WorkerAssignmentSummary, '
 
 /** A role-like instruction in authored text is not evidence that the app added it. */
 export function workerOwnTask(brief: string, preset: WorkerRolePreset = 'general'): string {
-  const prefixes: string[] = preset === 'general' ? [] : [WORKER_ROLE_BRIEF_PREFIX[preset]];
-  if (preset === 'explorer') prefixes.push(LEGACY_EXPLORER_PREFIX);
-  if (preset === 'test-runner') prefixes.push(LEGACY_TEST_RUNNER_PREFIX);
+  const prefixes = roleBriefPrefixes(preset);
   let own = brief;
-  if (brief.startsWith(CONTEXT_HEADING)) {
-    const first = brief.indexOf(TASK_HEADING);
-    if (first >= 0 && brief.indexOf(TASK_HEADING, first + TASK_HEADING.length) < 0) {
-      own = brief.slice(first + TASK_HEADING.length).trim() || brief;
-    } else if (first >= 0) {
+  if (CONTEXT_HEADING_RE.test(brief)) {
+    const headings = [...brief.matchAll(TASK_HEADING_RE)];
+    const [only] = headings;
+    if (headings.length === 1 && only) {
+      own = brief.slice(only.index + only[0].length).trim() || brief;
+    } else if (headings.length > 1) {
       // A heading in the shared context or the task is ambiguous unless exactly
-      // one heading introduces the matching generated role instruction.
-      const matches = prefixes.flatMap(prefix => {
-        const marker = `${TASK_HEADING}${prefix}`;
-        const at = brief.indexOf(marker);
-        if (at < 0) return [];
-        const next = brief.indexOf(marker, at + marker.length);
-        return next < 0 ? [at] : [at, next];
-      });
-      if (matches.length === 1) own = brief.slice(matches[0]! + TASK_HEADING.length).trim() || brief;
+      // one heading introduces a matching generated role instruction with its separator.
+      const matches = headings.filter(match => hasGeneratedRolePrefix(brief.slice(match.index + match[0].length), prefixes));
+      const [matched] = matches;
+      if (matches.length === 1 && matched) own = brief.slice(matched.index + matched[0].length).trim() || brief;
     }
   }
   for (const prefix of prefixes) {
     if (!own.startsWith(prefix)) continue;
     const rest = own.slice(prefix.length);
-    if (/^(?:\r?\n){2}/.test(rest)) return rest.trim() || own;
+    if (ROLE_SEPARATOR_RE.test(rest)) return rest.trim() || own;
   }
   return own;
 }

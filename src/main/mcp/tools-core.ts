@@ -47,7 +47,7 @@ import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
 import type { FileChange } from '../../shared/session.js';
 import { MAX_CONTEXT_CHARS, MAX_TASK_CHARS } from '../../shared/worker-brief.js';
-import { REASONING_EFFORTS, WORKER_ROLE_PRESETS } from '../../shared/session.js';
+import { normalizeStoredWorkerPreset, REASONING_EFFORTS, WORKER_ROLE_PRESETS } from '../../shared/session.js';
 import { DEFAULT_EXCLUDES, MAX_CONTENT_FILE_BYTES, globToRegExp, search, searchOneFile } from '../search.js';
 import {
   ApplyPatchError,
@@ -1641,6 +1641,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         // a click was needed (VM, 2026-10-17).
         const needsApproval = (info: { role: string; conversationId: string | null }): boolean =>
           info.role !== 'prime' && !!info.conversationId && approvalCardWaiting(info.conversationId);
+        const rows = state.agents.map(info => ({
+          info,
+          preset: info.role === 'worker' && !info.reviewer ? normalizeStoredWorkerPreset(info.workerPreset).preset : undefined
+        }));
         const awaitingUser = state.agents.filter(needsApproval);
         return {
           content: [
@@ -1648,15 +1652,15 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               type: 'text' as const,
               text:
                 `You are ${me.id}.\n` +
-                state.agents
-                  .map(
-                    (info) =>
-                      `${info.id}  ${info.role}  ${shown(info)}${needsApproval(info) ? ', needs the user to answer a tool approval in its chat' : ''}  waiting ${info.pending}  ${info.label}` +
-                      (info.model ? `  model ${info.model}` : '') +
-                      (info.reasoningEffort ? `  reasoning ${info.reasoningEffort}` : '') +
-                      (info.result
-                        ? `\n    ${info.state === 'failed' ? 'failure' : info.state === 'finished' ? 'result' : 'latest result'}: ${info.result.slice(0, 300)}`
-                        : '')
+                rows
+                  .map(({ info, preset }) =>
+                    `${info.id}  ${info.role}  ${shown(info)}${needsApproval(info) ? ', needs the user to answer a tool approval in its chat' : ''}  waiting ${info.pending}  ${info.label}` +
+                    (preset ? `  preset ${preset}` : '') +
+                    (info.model ? `  model ${info.model}` : '') +
+                    (info.reasoningEffort ? `  reasoning ${info.reasoningEffort}` : '') +
+                    (info.result
+                      ? `\n    ${info.state === 'failed' ? 'failure' : info.state === 'finished' ? 'result' : 'latest result'}: ${info.result.slice(0, 300)}`
+                      : '')
                   )
                   .join('\n') +
                 (me.id === PRIME_ID
@@ -1691,9 +1695,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             ...(providerSessionOwner ? { identity_mode: 'provider-session', conversation_id_available: false } : {}),
             free_worker_slots: slots,
             ...(families.length > 1 ? { available_runs: families } : {}),
-            agents: state.agents.map((info) => ({
+            agents: rows.map(({ info, preset }) => ({
               id: info.id,
               role: info.role,
+              ...(preset ? { worker_preset: preset } : {}),
               label: info.label,
               model: info.model,
               reasoning_effort: info.reasoningEffort,

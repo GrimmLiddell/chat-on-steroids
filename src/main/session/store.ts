@@ -44,7 +44,7 @@ import type {
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
 import { MAX_SAVED_WORKER_BRIEF } from '../../shared/worker-brief.js';
-import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, isWorkerRolePreset, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, humanQuestionAuthoredAfter, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, normalizeStoredWorkerPreset, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, humanQuestionAuthoredAfter, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
 import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
@@ -753,7 +753,7 @@ export async function createSession(options: {
     }
   }
   const summary = emptySummary(id, options.title?.trim() || 'ChatGPT session', options.conversationId ?? null);
-  summary.origin = options.origin ?? null;
+  summary.origin = options.origin ? normalizeOrigin(options.origin, id) : null;
   if (options.titleSource) summary.titleSource = options.titleSource;
   if (options.origin?.fromSessionId) {
     const source = await getSession(options.origin.fromSessionId);
@@ -3267,16 +3267,22 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
         typeof assignment.agentId !== 'string' || typeof assignment.label !== 'string' || assignment.label.length > 60 ||
         typeof assignment.task !== 'string' || assignment.task.length > MAX_SAVED_WORKER_BRIEF || !Number.isFinite(assignment.recordedAt))) {
       delete publicSummary.workerAssignment;
-    } else if (assignment && assignment.workerPreset !== undefined && (!isWorkerRolePreset(assignment.workerPreset) || assignment.workerPreset === 'general')) {
-      delete assignment.workerPreset;
-      logWarn(`session-store: stripped invalid or disallowed workerAssignment.workerPreset on load for session ${publicSummary.id ?? 'unknown'}`);
+    } else if (assignment && assignment.workerPreset !== undefined) {
+      const { preset, invalid } = normalizeStoredWorkerPreset(assignment.workerPreset);
+      if (!preset) delete assignment.workerPreset;
+      if (invalid) {
+        logWarn(`session-store: stripped invalid or disallowed workerAssignment.workerPreset on load for session ${publicSummary.id ?? 'unknown'}`);
+      }
     }
     if (publicSummary.workerAssignment && publicSummary.workerAssignment.taskFromMessage !== true) {
       delete publicSummary.workerAssignment.taskFromMessage;
     }
-    if (publicSummary.origin?.workerPreset !== undefined && (!isWorkerRolePreset(publicSummary.origin.workerPreset) || publicSummary.origin.workerPreset === 'general')) {
-      delete publicSummary.origin.workerPreset;
-      logWarn(`session-store: stripped invalid or disallowed origin.workerPreset on load for session ${publicSummary.id ?? 'unknown'}`);
+    if (publicSummary.origin?.workerPreset !== undefined) {
+      const { preset, invalid } = normalizeStoredWorkerPreset(publicSummary.origin.workerPreset);
+      if (!preset) delete publicSummary.origin.workerPreset;
+      if (invalid) {
+        logWarn(`session-store: stripped invalid or disallowed origin.workerPreset on load for session ${publicSummary.id ?? 'unknown'}`);
+      }
     }
     const finish = publicSummary.finishTurn;
     if (finish !== undefined && finish !== null && (!finish || typeof finish !== 'object' ||
@@ -4417,6 +4423,16 @@ export async function clearProjectNote(id: string): Promise<void> {
   });
 }
 
+function normalizeOrigin(origin: SessionOrigin, id: string): SessionOrigin {
+  const { preset, invalid } = normalizeStoredWorkerPreset(origin.workerPreset);
+  if (invalid) {
+    logWarn(`session-store: stripped invalid or disallowed origin.workerPreset on write for session ${id}`);
+  }
+  if (origin.workerPreset === undefined) return origin;
+  const { workerPreset: _dropped, ...rest } = origin;
+  return preset ? { ...rest, workerPreset: preset } : rest;
+}
+
 /**
  * Records that this app opened the chat, and names the session accordingly.
  *
@@ -4426,7 +4442,8 @@ export async function clearProjectNote(id: string): Promise<void> {
  * name contradicts.
  */
 export async function setSessionOrigin(id: string, origin: SessionOrigin, title: string): Promise<void> {
-  const parentProject = async () => origin.fromSessionId ? (await getSession(origin.fromSessionId))?.projectId : undefined;
+  const normalizedOrigin = normalizeOrigin(origin, id);
+  const parentProject = async () => normalizedOrigin.fromSessionId ? (await getSession(normalizedOrigin.fromSessionId))?.projectId : undefined;
   const entry = await ensureOpen(id);
   let written: string | undefined;
   await enqueueSessionOperation(entry, 'origin write', async () => {
@@ -4436,7 +4453,7 @@ export async function setSessionOrigin(id: string, origin: SessionOrigin, title:
     if (inheritedProject && entry.summary.projectId && entry.summary.projectId !== inheritedProject) throw new Error('Session origin belongs to another project');
     // A name the user gave the chat stays; the origin's title becomes the one clearing it restores.
     const named = entry.summary.titleSource === 'manual';
-    const staged = { ...entry.summary, origin, ...(named ? { autoTitle: { title: title.slice(0, 120), source: 'fallback' as const } } : { title: title.slice(0, 120) }),
+    const staged = { ...entry.summary, origin: normalizedOrigin, ...(named ? { autoTitle: { title: title.slice(0, 120), source: 'fallback' as const } } : { title: title.slice(0, 120) }),
       ...(inheritedProject ? { projectId: inheritedProject } : {}) };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
@@ -4463,16 +4480,29 @@ export async function recordWorkerAssignment(assignment: WorkerAssignmentSummary
   const summary = await findSessionByConversation(assignment.conversationId, { requireUnique: true });
   if (!summary) return false;
   const entry = await ensureOpen(summary.id);
+  const { preset: workerPreset, invalid } = normalizeStoredWorkerPreset(assignment.workerPreset);
+  const normalized: WorkerAssignmentSummary = {
+    conversationId: assignment.conversationId,
+    agentId: assignment.agentId,
+    label: assignment.label,
+    task: assignment.task,
+    ...(assignment.taskFromMessage === true ? { taskFromMessage: true } : {}),
+    ...(workerPreset ? { workerPreset } : {}),
+    recordedAt: assignment.recordedAt
+  };
   return enqueueSessionOperation(entry, 'worker assignment projection', async () => {
     const current = entry.summary;
-    if (current.conversationId !== assignment.conversationId || current.origin?.kind !== 'worker' ||
-        current.origin.agentId !== assignment.agentId) return false;
+    if (current.conversationId !== normalized.conversationId || current.origin?.kind !== 'worker' ||
+        current.origin.agentId !== normalized.agentId) return false;
+    if (invalid) {
+      logWarn(`session-store: stripped invalid or disallowed workerAssignment.workerPreset on write for session ${summary.id}`);
+    }
     const previous = current.workerAssignment;
-    if (previous && previous.recordedAt > assignment.recordedAt) return false;
-    if (previous && previous.conversationId === assignment.conversationId && previous.label === assignment.label &&
-        previous.task === assignment.task && previous.taskFromMessage === assignment.taskFromMessage &&
-        (previous.workerPreset ?? 'general') === (assignment.workerPreset ?? 'general')) return true;
-    const staged = { ...current, workerAssignment: { ...assignment } };
+    if (previous && previous.recordedAt > normalized.recordedAt) return false;
+    if (previous && previous.conversationId === normalized.conversationId && previous.label === normalized.label &&
+        previous.task === normalized.task && previous.taskFromMessage === normalized.taskFromMessage &&
+        previous.workerPreset === normalized.workerPreset) return true;
+    const staged = { ...current, workerAssignment: normalized };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
     publishAttachmentSummary(staged);

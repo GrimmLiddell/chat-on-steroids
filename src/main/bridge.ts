@@ -73,7 +73,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
-import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, isWorkerRolePreset, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
+import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, normalizeStoredWorkerPreset, toolCallSummary, unescapeMarkdown,
   type ReasoningEffort, type SessionEvent, type SessionOrigin, type StoredText, type ToolCallRecord, type WorkerRolePreset } from '../shared/session.js';
 import { blockedChatIds, isChatBlocked, chatBlockedAt } from './session/blocked-chats.js';
 export { CHAT_ACTIVE_MS, CHAT_SILENCE_MS } from '../shared/session.js';
@@ -4508,12 +4508,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const worker = agentInfoForOwnedConversation(id);
         if (worker?.role === 'worker') {
           const prime = primeForOwnedConversation(id);
+          const originPreset = worker.taskFromMessage === true ? undefined : normalizeStoredWorkerPreset(worker.workerPreset).preset;
           await noteChatOrigin(id, {
             kind: 'worker',
             fromSessionId: prime ? (await findSessionByConversation(prime, { requireUnique: true }))?.id ?? null : null,
             agentId: worker.id,
             task: worker.task,
-            ...(worker.workerPreset ? { workerPreset: worker.workerPreset } : {})
+            ...(originPreset ? { workerPreset: originPreset } : {})
           });
         }
       }
@@ -8295,7 +8296,8 @@ export function queueWorkerBootstrap(agent: string, task: string, model: string 
   // meaning for one outside a run, and manufacturing an unscoped command here is exactly how
   // stale durable work later becomes somebody else's `worker-1`.
   if (!runId || !swarmRunning(runId)) return null;
-  const command = queue({ type: 'worker', agent, task, ...(workerPreset && workerPreset !== 'general' ? { workerPreset } : {}), model, reasoningEffort, runId });
+  const { preset: normalizedPreset } = normalizeStoredWorkerPreset(workerPreset);
+  const command = queue({ type: 'worker', agent, task, ...(normalizedPreset ? { workerPreset: normalizedPreset } : {}), model, reasoningEffort, runId });
   // Start the clock at broker admission, exactly as a revival does. A bootstrap that never
   // reaches a page is the case that has no other clock at all.
   armDeadline(command);
@@ -13884,21 +13886,25 @@ function restoredCommandSpec(version: number, raw: Partial<CommandSpec>): Comman
     // proof this old bootstrap must not be resurrected merely because its run id still matches a
     // sibling's active incarnation. `active` remains valid for the lost-ACK case: the binding may
     // already be durable while the leased browser command is still waiting for its retry.
-    const workerState = swarmState(worker.runId).agents.find((entry) => entry.id === worker.agent && entry.role === 'worker')?.state;
-    if (workerState !== 'invited' && workerState !== 'active') return null;
+    const brokerWorker = swarmState(worker.runId).agents.find((entry) => entry.id === worker.agent && entry.role === 'worker');
+    if (brokerWorker?.state !== 'invited' && brokerWorker?.state !== 'active') return null;
     // Rows written before worker models existed carry no model; rows with a malformed one
     // are repaired to the default rather than refused, so a bad slug can never strand a run.
     // Reasoning restores under the same rule, against the canonical vocabulary.
-    const validPreset = isWorkerRolePreset(worker.workerPreset) && worker.workerPreset !== 'general'
-      ? worker.workerPreset
-      : undefined;
-    if (worker.workerPreset !== undefined && validPreset === undefined) {
+    const task = worker.task.slice(0, 512 * 1024);
+    const { preset: storedPreset, invalid } = normalizeStoredWorkerPreset(worker.workerPreset);
+    let validPreset = storedPreset;
+    if (invalid) {
+      const { preset: brokerPreset } = normalizeStoredWorkerPreset(brokerWorker.workerPreset);
+      if (brokerPreset && brokerWorker.taskFromMessage !== true && brokerWorker.task === task) {
+        validPreset = brokerPreset;
+      }
       logWarn(`bridge: stripped invalid or disallowed workerPreset from persisted worker command for ${worker.agent}`);
     }
     return {
       type: 'worker',
       agent: worker.agent,
-      task: worker.task.slice(0, 512 * 1024),
+      task,
       ...(validPreset ? { workerPreset: validPreset } : {}),
       model: isModelSlug(worker.model) ? worker.model : null,
       reasoningEffort: isReasoningEffort(worker.reasoningEffort) ? worker.reasoningEffort : null,

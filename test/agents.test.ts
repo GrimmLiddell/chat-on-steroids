@@ -5096,6 +5096,100 @@ describe('through the MCP endpoint', () => {
     const worker = (structured.agents as Array<Record<string, unknown>>).find((agent) => agent.id === 'worker-1');
     expect(worker).toMatchObject({ id: 'worker-1', role: 'worker', state: 'active' });
   });
+
+  it('reports specialized worker presets in status text and structuredContent without altering general, prime, or Goal reviewer', async () => {
+    await setEnabled(true, 6);
+    const run = spawn({
+      caller: prime,
+      workers: [
+        { label: 'Alpha map', task: 'Trace module boundaries', role: 'explorer' },
+        { label: 'Beta check', task: 'Audit auth changes', role: 'reviewer' },
+        { label: 'Gamma suite', task: 'Run targeted unit tests', role: 'test-runner' },
+        { label: 'Explorer notes', task: 'General follow-up work', role: 'general' },
+        { label: 'Legacy helper', task: 'Unscoped task' },
+        { task: 'Review this Goal step', reviewer: true }
+      ]
+    });
+    const [explorer, reviewer, runner, general, legacy, goalReviewer] = run.created;
+    expect(bindConversation(explorer!.id, 'c-status-explorer', run.runId)).toBe(true);
+    expect(bindConversation(reviewer!.id, 'c-status-reviewer', run.runId)).toBe(true);
+    expect(bindConversation(runner!.id, 'c-status-runner', run.runId)).toBe(true);
+    expect(bindConversation(general!.id, 'c-status-general', run.runId)).toBe(true);
+    expect(bindConversation(legacy!.id, 'c-status-legacy', run.runId)).toBe(true);
+    expect(bindConversation(goalReviewer!.id, 'c-status-goal-reviewer', run.runId)).toBe(true);
+    finishAgent({ conversationId: 'c-status-explorer' }, 'Mapped the graph');
+
+    const text = await asChat(PRIME_CHAT, 'status');
+    const structured = await structuredAsChat(PRIME_CHAT, 'status');
+    const rows = text.split('\n');
+    const rowFor = (id: string) => rows.find((line) => line.startsWith(`${id}  `)) ?? '';
+    const agentList = structured.agents as Array<Record<string, unknown>>;
+    const entryFor = (id: string) => agentList.find((agent) => agent.id === id);
+
+    expect(entryFor(PRIME_ID)).toMatchObject({ id: PRIME_ID, role: 'prime' });
+    expect('worker_preset' in entryFor(PRIME_ID)!).toBe(false);
+    expect(rowFor(PRIME_ID)).not.toContain('  preset ');
+
+    expect(entryFor(explorer!.id)).toMatchObject({
+      id: explorer!.id,
+      role: 'worker',
+      worker_preset: 'explorer',
+      label: 'Alpha map',
+      state: 'sleeping',
+      revivable: true
+    });
+    expect(rowFor(explorer!.id)).toContain('  worker  sleeping (reusable; wake with action=message)');
+    expect(rowFor(explorer!.id)).toContain('  Alpha map  preset explorer');
+
+    expect(entryFor(reviewer!.id)).toMatchObject({
+      id: reviewer!.id,
+      role: 'worker',
+      worker_preset: 'reviewer',
+      label: 'Beta check',
+      state: 'active'
+    });
+    expect(rowFor(reviewer!.id)).toContain('  Beta check  preset reviewer');
+
+    expect(entryFor(runner!.id)).toMatchObject({
+      id: runner!.id,
+      role: 'worker',
+      worker_preset: 'test-runner',
+      label: 'Gamma suite',
+      state: 'active'
+    });
+    expect(rowFor(runner!.id)).toContain('  Gamma suite  preset test-runner');
+
+    for (const ordinary of [
+      { id: general!.id, label: 'Explorer notes' },
+      { id: legacy!.id, label: 'Legacy helper' },
+      { id: goalReviewer!.id, label: 'Reviewer' }
+    ]) {
+      const entry = entryFor(ordinary.id)!;
+      expect(entry).toMatchObject({ id: ordinary.id, role: 'worker', label: ordinary.label, state: 'active' });
+      expect('worker_preset' in entry).toBe(false);
+      expect(rowFor(ordinary.id)).toContain(`  ${ordinary.label}`);
+      expect(rowFor(ordinary.id)).not.toContain('  preset ');
+    }
+
+    // Parked (dormant) history keeps each sleeping worker's specialization visible in status.
+    finishAgent({ conversationId: 'c-status-reviewer' }, 'Audit done');
+    finishAgent({ conversationId: 'c-status-runner' }, 'Tests passed');
+    finishAgent({ conversationId: 'c-status-general' }, 'Follow-up done');
+    finishAgent({ conversationId: 'c-status-legacy' }, 'Legacy done');
+    finishAgent({ conversationId: 'c-status-goal-reviewer' }, 'No problems found.');
+    expect(releaseQuiescentRun()).toBe(true);
+
+    const parkedText = await asChat(PRIME_CHAT, 'status');
+    const parkedStructured = await structuredAsChat(PRIME_CHAT, 'status');
+    const parkedRows = parkedText.split('\n');
+    const parkedRow = (id: string) => parkedRows.find((line) => line.startsWith(`${id}  `)) ?? '';
+    const parkedEntry = (id: string) => (parkedStructured.agents as Array<Record<string, unknown>>).find((agent) => agent.id === id);
+    expect(parkedEntry(explorer!.id)).toMatchObject({ id: explorer!.id, role: 'worker', worker_preset: 'explorer', state: 'sleeping' });
+    expect(parkedRow(explorer!.id)).toContain('  Alpha map  preset explorer');
+    expect('worker_preset' in parkedEntry(general!.id)!).toBe(false);
+    expect(parkedRow(general!.id)).not.toContain('  preset ');
+    await setEnabled(true);
+  });
 });
 
 /**

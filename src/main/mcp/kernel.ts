@@ -698,7 +698,8 @@ export async function dispatch(
   run: () => Promise<ToolResult>,
   parent?: CallContext,
   setupProfileId: string | null = null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  presetNeedsIdentity = false
 ): Promise<ToolResult> {
   // The context is built here, one layer out from where the work happens, because the
   // compaction barrier asks about the whole request and not just the handler. A call is
@@ -729,7 +730,7 @@ export async function dispatch(
   const confirmUse = !parent && inboundProviderRequest() ? beginPluginToolCall(surface) : null;
   try {
     const result = await trackMcpRequest(() =>
-      trackInFlight(context, () => dispatchTracked(context, name, args, transportKey, requestId, surface, run, !!parent))
+      trackInFlight(context, () => dispatchTracked(context, name, args, transportKey, requestId, surface, run, !!parent, presetNeedsIdentity))
     );
     // In-process callers have no socket; resolving their outer invocation publishes it.
     if (!parent && !inboundPublication()) context.publication!.completedAt = Date.now();
@@ -801,7 +802,8 @@ async function dispatchTracked(
   requestId: string | null,
   surface: SurfaceId,
   run: () => Promise<ToolResult>,
-  nested: boolean
+  nested: boolean,
+  presetNeedsIdentity: boolean
 ): Promise<ToolResult> {
   noteTransportIdentity(transportKey);
   const markTiming = beginToolTiming();
@@ -819,7 +821,7 @@ async function dispatchTracked(
   // Cheap, non-blocking ingress identity. When the page has already reported this exact
   // request id, identity-sensitive handlers (workspace/session/agents) see it before they
   // touch state. If the page is one tick late this stays null; only handlers that actually
-  // require identity wait for their own exact mate. Ordinary absolute reads/execs never wait.
+  // require identity wait for their own exact mate. Ordinary absolute reads/execs need no workspace hold.
   if (!nested) setCallerConversation(context, callerConversation(name, startedAt, requestId));
   await reconcileAgentRequestOwners().catch(error => {
     logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
@@ -927,6 +929,13 @@ async function dispatchTracked(
         'While a chat is blocked, a Compact & Resume is open or the strict chat allowlist is on, every call without proof waits so a block cannot be bypassed.',
         name, surface, startedAt, identityWindow(REQUEST_ID_GRACE_MS), requestId)
     );
+  }
+  // A preset can require exact attribution even for self-contained calls such as agents status.
+  // Give the page the same ingress window, not a second wait after a workspace hold.
+  if (!nested && requestId && !context.caller.conversationId && presetNeedsIdentity && hasRestrictedPresetWorkers()) {
+    const remaining = identityWindow(IDENTITY_EVIDENCE_MS - (Date.now() - startedAt));
+    if (remaining > 0) setCallerConversation(context, await holdForPageEvidence('worker_preset',
+      'Worker presets need a proven chat to select the applicable role.', name, surface, startedAt, remaining, requestId));
   }
   if (!context.caller.conversationId) {
     const resolved = callerConversation(name, startedAt, requestId);
@@ -1751,7 +1760,8 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
           () => handler(args),
           undefined,
           ctx.setupProfileId ?? null,
-          mcpCtx?.mcpReq?.signal
+          mcpCtx?.mcpReq?.signal,
+          !readOnly && !isPresetInspection(name, surface)
         )) as never);
     },
     guarded(cap, name, fn) {
@@ -1775,6 +1785,11 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
       );
     }
   };
+}
+
+// The copied Codex ToolSpec has no annotations. Core still enforces Read and the approved path.
+function isPresetInspection(name: string, surface?: SurfaceId): boolean {
+  return surface === 'core' && name === 'view_image';
 }
 
 /** What the Goal step reviewer may run besides read-only tools: commands, to read diffs and run tests. */
@@ -1806,6 +1821,7 @@ export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown,
       'but it does not change files or start or message workers. Report what should change instead; the Goal chat makes the changes.');
   }
 
+  if (isPresetInspection(name, surface)) return null;
   if (!conversationId && hasRestrictedPresetWorkers()) {
     const providerKey = call?.caller.providerSessionKey ?? null;
     const trustedProviderPrime =
@@ -1824,8 +1840,6 @@ export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown,
   if (coordination || (conversationId && goalReviewer)) return null;
   const preset = workerPresetForConversation(restrictionOwner);
   if (!preset || preset === 'general') return null;
-  // Copied Codex ToolSpecs intentionally omit MCP annotations. Core still checks Read and the approved path.
-  if (surface === 'core' && name === 'view_image') return null;
   if (preset === 'test-runner' && REVIEWER_TOOLS.has(name)) return null;
   logInfo(`agent preset ${preset}: ${what} refused because this role preset is restricted`);
   const article = preset === 'explorer' ? 'an' : 'a';

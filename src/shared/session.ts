@@ -1005,8 +1005,14 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
 
 export const WORKER_ROLE_PRESETS = ['general', 'explorer', 'reviewer', 'test-runner'] as const;
 export type WorkerRolePreset = (typeof WORKER_ROLE_PRESETS)[number];
+export type StoredWorkerRolePreset = Exclude<WorkerRolePreset, 'general'>;
 export function isWorkerRolePreset(value: unknown): value is WorkerRolePreset {
   return typeof value === 'string' && (WORKER_ROLE_PRESETS as readonly string[]).includes(value);
+}
+/** Normalizes persisted worker preset metadata: missing and `general` are standard (omitted without warning). */
+export function normalizeStoredWorkerPreset(value: unknown): { preset: StoredWorkerRolePreset | undefined; invalid: boolean } {
+  if (!isWorkerRolePreset(value)) return { preset: undefined, invalid: value !== undefined };
+  return { preset: value === 'general' ? undefined : value, invalid: false };
 }
 
 export interface AgentInfo {

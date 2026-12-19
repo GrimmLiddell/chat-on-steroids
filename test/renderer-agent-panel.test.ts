@@ -586,3 +586,54 @@ it('re-renders an open worker when only its model changes to Pro, since its noti
   await Promise.resolve(); await Promise.resolve();
   expect(load).toHaveBeenCalledTimes(1);
 });
+
+it('falls back to origin task when archived workerAssignment.task is whitespace-only and keeps non-empty authored text untrimmed', () => {
+  dom = new JSDOM('<main></main><button></button>');
+  Object.assign(globalThis, { document: dom.window.document });
+  const host = document.querySelector('main')!, toggle = document.querySelector('button')!;
+  const panel = createAgentPanel({ host, toggle, load: async () => ({ events: [] }), render: () => [], openMain: vi.fn(),
+    working: () => false });
+  panel.update('prime', [
+    {
+      id: 'w-blank-saved',
+      title: 'worker-1 · Audit auth',
+      conversationId: 'chat-blank',
+      startedAt: 1,
+      updatedAt: 2,
+      origin: {
+        kind: 'worker',
+        fromSessionId: 'prime',
+        agentId: 'worker-1',
+        task: '[Role: reviewer — Inspect code, diffs, and tests critically for bugs or regressions; do not modify files or spawn workers.]\n\nAudit auth',
+        workerPreset: 'reviewer'
+      },
+      workerAssignment: {
+        conversationId: 'chat-blank',
+        agentId: 'worker-1',
+        label: 'Security',
+        task: '   \n\t  ',
+        recordedAt: 2
+      }
+    },
+    {
+      id: 'w-padded-wake',
+      title: 'worker-2 · Initial',
+      conversationId: 'chat-padded',
+      startedAt: 1,
+      updatedAt: 2,
+      origin: { kind: 'worker', fromSessionId: 'prime', agentId: 'worker-2', task: 'Initial', workerPreset: 'reviewer' },
+      workerAssignment: {
+        conversationId: 'chat-padded',
+        agentId: 'worker-2',
+        label: 'Follow-up',
+        task: '  Keep leading and trailing spaces  ',
+        taskFromMessage: true,
+        workerPreset: 'reviewer',
+        recordedAt: 3
+      }
+    }
+  ] as SessionSummary[]);
+  toggle.click();
+  const tasks = [...host.querySelectorAll('.agent-card-task')].map((el) => el.textContent);
+  expect(tasks).toEqual(['Audit auth', '  Keep leading and trailing spaces  ']);
+});

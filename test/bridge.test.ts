@@ -23209,4 +23209,110 @@ describe('turn_messages retraction over bridge', () => {
       expect.objectContaining({ kind: 'assistant_message', messageId: 'msg-dropped', retracted: true })
     ]);
   });
+
+});
+
+describe('worker preset metadata over bridge', () => {
+  it('recovers a damaged persisted reviewer command preset and preserves an existing manual title on wake', async () => {
+    await pair();
+    const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
+    const logger = await import('../src/main/logger.js');
+    const warn = vi.spyOn(logger, 'logWarn');
+    try {
+      const res = spawn({
+        workers: [
+          { task: 'Audit auth', role: 'reviewer' },
+          { task: 'Regular task', role: 'general' }
+        ],
+        caller: { conversationId: PRIME_CHAT }
+      });
+      const reviewer = res.created[0]!;
+      const general = res.created[1]!;
+
+      await writeDurableNow('bridge-commands', {
+        version: 4,
+        commands: [
+          {
+            id: 'cmd-e2e-corrupt-reviewer',
+            createdAt: Date.now(),
+            phase: 'queued',
+            spec: {
+              type: 'worker',
+              agent: reviewer.id,
+              task: reviewer.task,
+              workerPreset: 'corrupt-role',
+              model: null,
+              reasoningEffort: null,
+              runId: res.runId
+            }
+          },
+          {
+            id: 'cmd-e2e-valid-general',
+            createdAt: Date.now(),
+            phase: 'queued',
+            spec: {
+              type: 'worker',
+              agent: general.id,
+              task: general.task,
+              workerPreset: 'general',
+              model: null,
+              reasoningEffort: null,
+              runId: res.runId
+            }
+          }
+        ],
+        receipts: []
+      });
+      resetBridgeForTests();
+      await restoreCommands();
+
+      const reviewerChat = '12121212-1111-4222-8333-444444444444';
+      await request('POST', '/commands/redeem', { body: { id: 'cmd-e2e-corrupt-reviewer', client: 'tab-reviewer' } });
+      const ack = await request('POST', '/commands/ack', {
+        body: { id: 'cmd-e2e-corrupt-reviewer', client: 'tab-reviewer', status: 'sent', conversationId: reviewerChat, agent: reviewer.id }
+      });
+      expect(ack.status).toBe(200);
+      await recordFinalForTest(reviewerChat, 'turn-reviewer-1');
+
+      const session = await findSessionByConversation(reviewerChat);
+      expect(session?.origin?.workerPreset).toBe('reviewer');
+      expect(session?.title).toBe(`${reviewer.id} · Audit auth`);
+
+      // Existing origin and manual title must survive a subsequent wake observation.
+      await sessionStoreModule.renameSession(session!.id, 'My reviewer chat');
+      finishAgent({ conversationId: reviewerChat }, 'done');
+      const quotedWake = `${WORKER_ROLE_BRIEF_PREFIX.reviewer}\n\nExplain this quote`;
+      wake([{ to: reviewer.id, text: quotedWake }]);
+      await recordFinalForTest(reviewerChat, 'turn-reviewer-2');
+      const afterWake = await getSession(session!.id);
+      expect(afterWake?.title).toBe('My reviewer chat');
+      expect(afterWake?.origin?.workerPreset).toBe('reviewer');
+      expect(afterWake?.origin?.task).toBe(reviewer.task);
+
+      const bridgeWarnings = warn.mock.calls.map(args => String(args[0])).filter(msg => msg.includes('bridge: stripped invalid'));
+      expect(bridgeWarnings).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('keeps a quoted role header when the first session arrives after wake', async () => {
+    await pair();
+    const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
+    // Late origin reconstitution after a wake (no prior session/origin exists yet): must not strip quoted header.
+    const lateChat = '34343434-1111-4222-8333-444444444444';
+    const lateRun = spawn({
+      workers: [{ task: 'Initial review', role: 'reviewer' }],
+      caller: { conversationId: PRIME_CHAT }
+    });
+    const lateWorker = lateRun.created[0]!;
+    expect(bindConversation(lateWorker.id, lateChat, lateRun.runId)).toBe(true);
+    finishAgent({ conversationId: lateChat }, 'done');
+    const lateQuote = `${WORKER_ROLE_BRIEF_PREFIX.reviewer}\n\nKeep quoted header`;
+    stageMessages({ conversationId: PRIME_CHAT }, [{ to: lateWorker.id, text: lateQuote }]).commit();
+    await recordFinalForTest(lateChat, 'turn-late-wake-1');
+    const lateSession = await findSessionByConversation(lateChat);
+    expect(lateSession?.origin?.workerPreset).toBeUndefined();
+    expect(lateSession?.title).toContain('[Role: reviewer');
+  });
 });

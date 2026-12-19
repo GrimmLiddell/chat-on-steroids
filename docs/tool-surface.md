@@ -141,11 +141,12 @@ Available while multi-agent mode is enabled. It has exactly four actions:
   when no setting is chosen. The vocabulary is the one in `shared/session.ts`; `pro` is the
   ChatGPT browser Power tier and is listed here because a worker is a real browser chat.
   Each worker can specify `role`: `general`, `explorer`, `reviewer`, or `test-runner`. Explorer and reviewer can inspect the project but cannot run commands, edit files, or start workers. Test-runner may run commands and poll processes, but cannot use direct file-edit tools or start workers. Test commands can still write files: worktrees separate checkouts, not process permissions. The existing Goal step reviewer is unchanged.
-  All four presets can inspect approved images with `read` or `view_image` when Read is enabled. Presets do not change tool discovery: when the connector advertises commands instead of `find`, explorer and reviewer use `read` (including globs) and have no dedicated content search.
+  All four presets can inspect approved images with `read` or `view_image` when Read is enabled. Presets do not change tool discovery or advertised declarations: when the connector advertises commands instead of `find`, `explorer` and `reviewer` use `read` (including globs) and have no dedicated content search.
+  The three specialized presets cannot use `exec` (Code Mode), `update_plan`, or `ask_user_to_run` even when advertised. Test-runner can use `exec_command`, but not a direct patch intercepted there.
   On restart a missing preset keeps legacy general access, but a damaged worker preset in the broker snapshot restores as read-only `explorer`.
 - `message` sends one message or an all-or-nothing batch. Messaging a sleeping worker is what
   wakes it, in the chat it already has.
-- `status` reports the run and workers, including who is asleep and how many worker slots are free.
+- `status` reports the run and workers, including who is asleep, how many worker slots are free, and each specialized worker's preset (`preset <name>` in the text table and optional `worker_preset` on `structuredContent.agents[]`, omitted for `prime`, `general`, workers without a preset, and the built-in Goal step reviewer; `role` remains `prime` or `worker`).
 - `finish` is a worker's handoff to the prime. It reports a result and puts that worker to sleep.
 
 Workers sleep rather than end. A worker that has reported keeps its ChatGPT conversation and

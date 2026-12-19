@@ -15,7 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState, WorkerRolePreset } from '../shared/session.js';
-import { REASONING_EFFORTS, isReasoningEffort, isWorkerRolePreset } from '../shared/session.js';
+import { REASONING_EFFORTS, isReasoningEffort, isWorkerRolePreset, normalizeStoredWorkerPreset } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
@@ -1050,12 +1050,13 @@ export function reconcileAgentRequestOwners(): Promise<void> {
             // Each origin write follows an await; a key that became ambiguous meanwhile writes nothing more.
             if (!ownerProofHolds(owner, proof)) break;
             if (agent.info.role !== 'worker' || !agent.info.conversationId) continue;
+            const originPreset = agent.info.taskFromMessage === true ? undefined : normalizeStoredWorkerPreset(agent.info.workerPreset).preset;
             await noteChatOrigin(agent.info.conversationId, {
               kind: 'worker',
               fromSessionId: parentSession.id,
               agentId: agent.info.id,
               task: agent.info.task,
-              ...(agent.info.workerPreset ? { workerPreset: agent.info.workerPreset } : {})
+              ...(originPreset ? { workerPreset: originPreset } : {})
             });
           }
         }
@@ -5563,16 +5564,19 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
     const info = agent?.info;
     if (info?.role !== 'worker' || typeof info.conversationId !== 'string' || typeof info.id !== 'string' ||
         typeof info.label !== 'string' || typeof info.task !== 'string') continue;
-    const key = JSON.stringify([info.id, info.label, info.task, info.workerPreset ?? 'general', info.taskFromMessage === true]);
+    const { preset: workerPreset, invalid } = normalizeStoredWorkerPreset(info.workerPreset);
+    const taskFromMessage = info.taskFromMessage === true;
+    const key = JSON.stringify([info.id, info.label, info.task, workerPreset ?? 'general', taskFromMessage]);
     if (archivedAssignments.get(info.conversationId) === key) continue;
+    if (invalid) logWarn(`multi-agent: stripped invalid workerPreset while archiving presentation for ${info.id}`);
     try {
       const saved = await recordWorkerAssignment({
         conversationId: info.conversationId,
         agentId: info.id,
         label: info.label,
         task: info.task,
-        ...(info.taskFromMessage === true ? { taskFromMessage: true } : {}),
-        ...(info.workerPreset ? { workerPreset: info.workerPreset } : {}),
+        ...(taskFromMessage ? { taskFromMessage: true } : {}),
+        ...(workerPreset ? { workerPreset } : {}),
         recordedAt: snapshot.savedAt
       });
       if (saved) archivedAssignments.set(info.conversationId, key);

@@ -122,7 +122,7 @@ export function createAgentPanel(options: {
     const saved = worker.workerAssignment?.agentId === identity && worker.workerAssignment.conversationId === worker.conversationId
       ? worker.workerAssignment : null;
     // Keep the format and role with the text they describe. Wake messages are authored verbatim.
-    const assignment = owner?.task?.trim() ? owner : saved?.task ? saved : null;
+    const assignment = owner?.task?.trim() ? owner : saved?.task.trim() ? saved : null;
     const task = assignment
       ? workerAssignmentTask(assignment)
       : workerOwnTask(worker.origin?.task || worker.title, worker.origin?.workerPreset);
