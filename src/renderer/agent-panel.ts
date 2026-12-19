@@ -4,7 +4,7 @@ import type { AgentInfo, SessionSummary, SessionEvent } from '../shared/session.
 import type { MultiAgentSettings } from '../shared/types.js';
 import { workerReportedFinish } from '../shared/session-activity.js';
 import { evaluateWorkerOverviewHealth } from '../shared/agent-health.js';
-import { workerOwnTask } from '../shared/worker-brief.js';
+import { workerAssignmentTask, workerOwnTask } from '../shared/worker-brief.js';
 import { compactNumber, el, elapsedDurationText, icon } from './dom.js';
 import { attachWorkPanelResize } from './work-panel-resize.js';
 import { workerAvatar } from './agent-communication.js';
@@ -55,7 +55,7 @@ export function createAgentPanel(options: {
   loadActivity?: (id: string) => Promise<SessionEvent[] | null>;
   openMain: (id: string) => void;
   working: (summary: SessionSummary) => boolean;
-  agent?: (summary: SessionSummary) => (Pick<AgentInfo, 'state' | 'task'> & Partial<Pick<AgentInfo, 'label' | 'workerPreset'>> & { conversationId?: string | null }) | null;
+  agent?: (summary: SessionSummary) => (Pick<AgentInfo, 'state' | 'task'> & Partial<Pick<AgentInfo, 'label' | 'workerPreset' | 'taskFromMessage'>> & { conversationId?: string | null }) | null;
   /** The model as the composer names it ("GPT-6 Sol · Instant"); the raw id without a catalog. */
   modelLabel?: (model: string, reasoningEffort: string | undefined) => string;
   /** The Active heading's slot count ("Active · 2 / 3"), from `workerSlotLimit`; none without it. */
@@ -120,8 +120,11 @@ export function createAgentPanel(options: {
     const identity = worker.origin?.agentId ?? worker.title.split(' · ')[0] ?? worker.title;
     const saved = worker.workerAssignment?.agentId === identity && worker.workerAssignment.conversationId === worker.conversationId
       ? worker.workerAssignment : null;
-    const workerPreset = owner?.workerPreset ?? saved?.workerPreset ?? worker.origin?.workerPreset ?? 'general';
-    const task = workerOwnTask(owner?.task?.trim() || saved?.task || worker.origin?.task || worker.title, workerPreset);
+    // Keep the format and role with the text they describe. Wake messages are authored verbatim.
+    const assignment = owner?.task?.trim() ? owner : saved?.task ? saved : null;
+    const task = assignment
+      ? workerAssignmentTask(assignment)
+      : workerOwnTask(worker.origin?.task || worker.title, worker.origin?.workerPreset);
     return { identity, task, name: workerName(identity, owner?.label ?? saved?.label) };
   }
   function list(): void {

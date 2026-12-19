@@ -46,6 +46,7 @@ import { checkpointBeforePatch } from '../checkpoints/index.js';
 import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
 import type { FileChange } from '../../shared/session.js';
+import { MAX_CONTEXT_CHARS, MAX_TASK_CHARS } from '../../shared/worker-brief.js';
 import { REASONING_EFFORTS, WORKER_ROLE_PRESETS } from '../../shared/session.js';
 import { DEFAULT_EXCLUDES, MAX_CONTENT_FILE_BYTES, globToRegExp, search, searchOneFile } from '../search.js';
 import {
@@ -1283,7 +1284,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
         context: z
           .string()
-          .max(4000)
+          .max(MAX_CONTEXT_CHARS)
           .optional()
           .describe(
             'spawn: shared instructions prepended to every task, e.g. repo, conventions, edit limits and validation.'
@@ -1295,7 +1296,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               task: z
                 .string()
                 .min(1)
-                .max(4000)
+                .max(MAX_TASK_CHARS)
                 .describe(
                   'This worker\'s job: objective, relevant files, constraints and expected handoff.'
                 ),

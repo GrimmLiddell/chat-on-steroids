@@ -32,3 +32,10 @@ it('removes a matching role header with CRLF separators', () => {
   const task = `${WORKER_ROLE_BRIEF_PREFIX.reviewer}\r\n\r\nInspect the changes`;
   expect(workerOwnTask(task, 'reviewer')).toBe('Inspect the changes');
 });
+
+it('recognizes the legacy test-runner instruction but keeps an authored copy in the task', () => {
+  const legacy = '[Role: test-runner — Run targeted build, typecheck, and test commands and report pass/fail diagnostics without modifying files.]';
+  const task = `${legacy}\n\nExplain this example`;
+  expect(workerOwnTask(task, 'test-runner')).toBe('Explain this example');
+  expect(workerOwnTask(workerBrief('', task, 'test-runner'), 'test-runner')).toBe(task);
+});

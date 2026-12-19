@@ -683,6 +683,8 @@ export interface WorkerAssignmentSummary {
   agentId: string;
   label: string;
   task: string;
+  /** Reused assignment: verbatim inbox text, not a generated spawn brief. */
+  taskFromMessage?: boolean;
   workerPreset?: WorkerRolePreset;
   recordedAt: number;
 }
@@ -1024,6 +1026,8 @@ export interface AgentInfo {
   label: string;
   /** Spawn brief, or a bounded inbox preview for the current reused assignment. */
   task: string;
+  /** True for inbox previews, which have no generated headings to strip. */
+  taskFromMessage?: boolean;
   /** The job's name from the spawn brief, kept when a wake replaces `task`; display only. */
   jobTitle?: string;
   /**

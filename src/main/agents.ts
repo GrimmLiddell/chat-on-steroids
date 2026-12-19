@@ -19,7 +19,7 @@ import { REASONING_EFFORTS, isReasoningEffort, isWorkerRolePreset } from '../sha
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
-import { WORKER_ROLE_BRIEF_PREFIX, workerBrief, workerOwnTask } from '../shared/worker-brief.js';
+import { MAX_CONTEXT_CHARS, MAX_TASK_CHARS, workerAssignmentTask, workerBrief, workerOwnTask } from '../shared/worker-brief.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { resolveChatModel, type ChatModelOption } from '../shared/chat-models.js';
 import { logInfo, logWarn } from './logger.js';
@@ -57,7 +57,6 @@ const MAX_INBOX_OFFER_CHARS = 32_000;
  * a couple of corrections.
  */
 export const MAX_BATCH_MESSAGES = 16;
-const MAX_TASK_CHARS = 4000;
 /**
  * A Goal step reviewer's brief or next-step message (#1832), at most. It carries the step's net
  * diffs, so it is written by the app and never by a model, and it is far from a ChatGPT message's own limit.
@@ -65,20 +64,6 @@ const MAX_TASK_CHARS = 4000;
 export const REVIEW_TEXT_CHARS = 26_000;
 /** How long a working reviewer holds its Goal chat's next step, at most. A maximum, not a delay. */
 export const REVIEW_MAX_MS = 10 * 60_000;
-/**
- * A sleeping worker may satisfy an exact repeated spawn only while the original spawn result
- * could realistically still be the result being retried. Beyond this window the same task is
- * new intent: history is persistent now, so lifetime sleeper matching would make it impossible
- * to deliberately create another worker with the same brief.
- */
-/**
- * The shared preamble one spawn may put in front of every worker's task.
- *
- * Its own budget rather than a share of the task's: the context is written once and the
- * tasks are written per worker, so charging one against the other would make adding a fourth
- * worker silently shrink the room for the standing instructions all four of them need.
- */
-const MAX_CONTEXT_CHARS = 4000;
 const MAX_LABEL_CHARS = 60;
 /**
  * How long a ChatGPT model slug in a worker's `model` field may be.
@@ -499,7 +484,7 @@ function cleanupOfferKey(identity: { runId: string; agentId: string }): string {
 /** A task-first row label, even when a worker was spawned without a custom label. */
 function cleanupDisplayLabel(info: AgentInfo): string {
   // A wake replaces `task` with the waking message; the checkout keeps the job's own name.
-  const title = info.label && info.label !== info.id ? info.label : info.jobTitle || workerOwnTask(info.task, info.workerPreset ?? 'general');
+  const title = info.label && info.label !== info.id ? info.label : info.jobTitle || workerAssignmentTask(info);
   return (title?.split(/[\r\n]/, 1)[0]?.trim() || info.label || info.id).slice(0, 160);
 }
 
@@ -1564,20 +1549,12 @@ export function identify(caller: Caller): AgentInfo {
 
 // -------------------------------------------------------------------- state
 
-/**
- * The one message a worker is opened with: the run's shared context, then its own task.
- *
- * Labelled, because the two halves are addressed differently — the context is standing
- * instruction for everyone in the run, the task is this worker's job — and a worker that
- * cannot tell them apart is one that reports back on the house rules.
- */
 const WORKER_ROLE_DEFAULT_LABEL: Record<Exclude<WorkerRolePreset, 'general'>, string> = {
   explorer: 'Explorer',
   reviewer: 'Reviewer',
   'test-runner': 'Tests'
 };
 
-const briefFor = workerBrief;
 function makeWorker(
   id: string,
   label: string,
@@ -2341,8 +2318,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     if (task.length > (worker.reviewer ? REVIEW_TEXT_CHARS : MAX_TASK_CHARS)) throw new AgentError(`Worker ${index + 1}'s task is too long`);
     const workerPreset: WorkerRolePreset | undefined =
       worker.role && worker.role !== 'general' ? worker.role : undefined;
-    const rawLabel = worker.label?.trim() || (worker.reviewer ? 'Reviewer' : workerPreset ? WORKER_ROLE_DEFAULT_LABEL[workerPreset] : '');
-    const label = rawLabel;
+    const label = worker.label?.trim() || (worker.reviewer ? 'Reviewer' : workerPreset ? WORKER_ROLE_DEFAULT_LABEL[workerPreset] : '');
     if (label.length > MAX_LABEL_CHARS) {
       throw new AgentError(`Worker ${index + 1}'s label is too long (limit ${MAX_LABEL_CHARS} characters)`);
     }
@@ -2352,12 +2328,11 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
       worker.model === undefined, worker.reasoning_effort === undefined, observedModels, defaultNotes);
     const model = requested.model, reasoningEffort = requested.effort;
     validateWorkerModel(index, model, reasoningEffort, observedModels);
-    const roleTask = workerPreset ? `${WORKER_ROLE_BRIEF_PREFIX[workerPreset]}\n\n${task}` : task;
     // Composed once, here, and stored as *the* task. Everything downstream — the bootstrap
     // the browser types, the repeated-spawn match, the status table, the snapshot — then
     // sees the same single string a worker actually receives, with no second field to keep
     // in step and no way for the two halves to be delivered apart.
-    return { label, task: briefFor(context, roleTask), model, reasoningEffort, workerPreset, reviewer: worker.reviewer === true };
+    return { label, task: workerBrief(context, task, workerPreset), model, reasoningEffort, workerPreset, reviewer: worker.reviewer === true };
   });
 
   const conversationId = input.caller.conversationId ?? null;
@@ -3986,7 +3961,7 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
 
 type WorkerAssignment = Pick<
   AgentInfo,
-  'label' | 'task' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
+  'label' | 'task' | 'taskFromMessage' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
 >;
 
 /**
@@ -4001,6 +3976,7 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   const previous = {
     label: agent.info.label,
     task: agent.info.task,
+    taskFromMessage: agent.info.taskFromMessage,
     result: agent.info.result,
     silenceParked: agent.info.silenceParked,
     silenceRecoveryTurnId: agent.info.silenceRecoveryTurnId,
@@ -4010,6 +3986,7 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   // An old report must not masquerade as the result of the waking assignment. Keep that
   // report in the prime's existing inbox/history; status carries only a bounded task preview.
   if (label !== undefined) agent.info.label = label;
+  agent.info.taskFromMessage = true;
   agent.info.task = agent.queue
     .filter((message) => message.ackedAt === null && !message.offeredViaRevival)
     .map((message) => message.text).join('\n\n').slice(0, MAX_TASK_CHARS);
@@ -5586,18 +5563,19 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
     const info = agent?.info;
     if (info?.role !== 'worker' || typeof info.conversationId !== 'string' || typeof info.id !== 'string' ||
         typeof info.label !== 'string' || typeof info.task !== 'string') continue;
-    const key = JSON.stringify([info.id, info.label, info.task, info.workerPreset ?? 'general']);
+    const key = JSON.stringify([info.id, info.label, info.task, info.workerPreset ?? 'general', info.taskFromMessage === true]);
     if (archivedAssignments.get(info.conversationId) === key) continue;
     try {
-      await recordWorkerAssignment({
+      const saved = await recordWorkerAssignment({
         conversationId: info.conversationId,
         agentId: info.id,
         label: info.label,
         task: info.task,
+        ...(info.taskFromMessage === true ? { taskFromMessage: true } : {}),
         ...(info.workerPreset ? { workerPreset: info.workerPreset } : {}),
         recordedAt: snapshot.savedAt
       });
-      archivedAssignments.set(info.conversationId, key);
+      if (saved) archivedAssignments.set(info.conversationId, key);
     } catch (err) {
       logWarn(`could not archive worker presentation: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -5996,6 +5974,7 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
         managedWorktreeCleaned: entry.info.managedWorktree === true && cleanupAcknowledged(entry.info),
         jobTitle: typeof entry.info.jobTitle === 'string' && entry.info.jobTitle ? entry.info.jobTitle.slice(0, 160) : undefined,
         workerPreset,
+        taskFromMessage: entry.info.taskFromMessage === true || undefined,
         model: isModelSlug(entry.info.model) ? entry.info.model : null,
         reasoningEffort: isReasoningEffort(entry.info.reasoningEffort) ? entry.info.reasoningEffort : null,
         sleptAt: typeof entry.info.sleptAt === 'number' ? entry.info.sleptAt : null,

@@ -4687,6 +4687,8 @@ selection still must confirm the exact request. Shared context carries common pr
 each worker gets its bounded assignment (with non-`general` presets carrying a compact role
 instruction prefix and kernel enforcement in `reviewerRefusal`: `explorer` and `reviewer` are
 read-only and refuse commands. `test-runner` allows commands but refuses direct edit tools (including shell-intercepted patches) and sub-worker spawning. Commands can write artifacts; a worktree is not a process sandbox. The built-in Goal step reviewer is separate).
+Core treats `view_image` as inspection for these presets without changing the copied Codex ToolSpec. `find` remains conditional on connector settings.
+`AgentInfo.taskFromMessage` and `WorkerAssignmentSummary.taskFromMessage` are optional presentation flags: true for a wake message, absent for a spawn brief or legacy snapshot. Never strip role instructions from authored wake text. Ordinary saved briefs use the shared format bound; cache only confirmed archive projections.
 On restore, missing presets retain legacy general access. An unknown worker preset in the broker
 snapshot is logged and downgraded to read-only explorer; display metadata never grants authority.
 Invitations, active workers,

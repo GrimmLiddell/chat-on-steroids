@@ -590,3 +590,162 @@ it('forwards workerPreset in requestWorkerBootstraps and logs warnings on damage
     resetDurableForTests();
   }
 });
+
+async function withWorkerStore(run: (store: typeof import('../src/main/session/store.js')) => Promise<void>) {
+  const store = await import('../src/main/session/store.js');
+  const durable = await import('../src/main/durable.js');
+  store.initSessionStore(tmpDir);
+  durable.initDurableStore(tmpDir);
+  try {
+    await run(store);
+  } finally {
+    await store.flushSessions();
+    store.resetSessionStoreForTests();
+    store.unsetSessionRootForTests();
+    durable.resetDurableForTests();
+  }
+}
+
+it.each(['general', 'explorer', 'reviewer', 'test-runner'] as const)('archives a maximum %s brief across reload', async role => {
+  const { archiveWorkerAssignments } = await import('../src/main/agents.js');
+  await withWorkerStore(async store => {
+    const conversationId = `archive-${role}`;
+    const task = '🧪'.repeat(2000);
+    const run = spawn({ caller: { conversationId: 'prime' }, context: 'c'.repeat(4000),
+      workers: [{ role, label: 'Nightly checks', task }] });
+    const info = run.created[0]!;
+    expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
+    const session = await store.createSession({ conversationId,
+      origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task } });
+    await archiveWorkerAssignments(snapshotSwarm());
+    await store.flushSessions();
+    store.resetSessionStoreForTests();
+    const saved = (await store.getSession(session.id))?.workerAssignment;
+    expect(saved?.label).toBe('Nightly checks');
+    expect(saved?.task).toBe(info.task);
+    expect(saved?.workerPreset).toBe(info.workerPreset);
+  });
+});
+
+it('retries a snapshot when the worker session appears after the first archive attempt', async () => {
+  const { archiveWorkerAssignments } = await import('../src/main/agents.js');
+  await withWorkerStore(async store => {
+    const run = spawn({ caller: { conversationId: 'prime' }, workers: [{ role: 'reviewer', task: 'Review' }] });
+    const info = run.created[0]!;
+    const conversationId = 'late-session';
+    expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
+    const snapshot = snapshotSwarm();
+    await archiveWorkerAssignments(snapshot);
+    const session = await store.createSession({ conversationId,
+      origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task } });
+    await archiveWorkerAssignments(snapshot);
+    expect((await store.getSession(session.id))?.workerAssignment?.workerPreset).toBe('reviewer');
+  });
+});
+
+it('returns an approved PNG through the real Core declarations for each preset', async () => {
+  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
+  const { validateNewRoot } = await import('../src/main/sandbox.js');
+  await withWorkerStore(async () => {
+    const roots = [{ name: 'proj', path: await validateNewRoot(tmpDir, []) }];
+    const cfg = defaultConfig();
+    await saveConfig({ ...cfg, roots, multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 4, autoWorktrees: false } });
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    await fs.writeFile(path.join(tmpDir, 'pixel.png'), Buffer.from(png, 'base64'));
+    const handlers = new Map<string, (args: object) => Promise<unknown>>();
+    const server = { registerTool: (name: string, _config: unknown, cb: (args: object) => Promise<unknown>) => handlers.set(name, cb) };
+    const caps = { ...cfg.capabilities, read: true };
+    registerCoreTools(createRegistrar(server as never, { roots, caps, readOnly: false }, 'core'));
+    const roles = ['general', 'explorer', 'reviewer', 'test-runner'] as const;
+    const run = spawn({ caller: { conversationId: 'prime' }, workers: roles.map(role => ({ role, task: `Inspect as ${role}` })) });
+    for (const [i, role] of roles.entries()) {
+      const chat = `image-${role}`;
+      expect(bindConversation(run.created[i]!.id, chat, run.runId)).toBe(true);
+      const view = (file: string) => withInboundRequestId(`req-${chat}`, () => handlers.get('view_image')!({ path: file }));
+      const result = await view('/proj/pixel.png');
+      expect(result, role).toMatchObject({ content: [expect.objectContaining({ type: 'image', mimeType: 'image/png' })] });
+      if (role === 'explorer') {
+        await fs.writeFile(path.join(tmpDir, 'bad.png'), 'invalid');
+        for (const target of ['/proj/bad.png', '/proj/missing.png', '/unknown/pixel.png']) {
+          expect(await view(target)).toMatchObject({ isError: true });
+        }
+        caps.read = false;
+        expect(await view('/proj/pixel.png')).toMatchObject({ isError: true,
+          content: [expect.objectContaining({ text: expect.stringMatching(/^TOOL_DISABLED:/) })] });
+        caps.read = true;
+      }
+    }
+  });
+});
+
+it('keeps a quoted role header in the panel after a wake, including the archived assignment', async () => {
+  const { archiveWorkerAssignments, finishAgent, stageMessages } = await import('../src/main/agents.js');
+  const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
+  const { createAgentPanel } = await import('../src/renderer/agent-panel.js');
+  const { JSDOM } = await import('jsdom');
+  await withWorkerStore(async store => {
+    const prime = { conversationId: 'prime', sessionId: null };
+    const run = spawn({ caller: prime, workers: [{ role: 'explorer', task: 'Initial' }] });
+    const info = run.created[0]!;
+    const conversationId = 'wake-chat';
+    expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
+    const session = await store.createSession({ conversationId,
+      origin: { kind: 'worker', fromSessionId: 'parent-session', agentId: info.id, task: info.task, workerPreset: 'explorer' } });
+    finishAgent({ conversationId, sessionId: null }, 'done');
+    const task = `${WORKER_ROLE_BRIEF_PREFIX.explorer}\n\nExplain the quote`;
+    const send = () => stageMessages(prime, [{ to: info.id, label: 'Explain', text: task }]);
+    const current = () => snapshotSwarm()!.activeRuns![0]!.agents.find(entry => entry.info.id === info.id)!.info;
+    const dom = new JSDOM('<main></main>');
+    const previous = globalThis.document;
+    Object.assign(globalThis, { document: dom.window.document });
+    try {
+      const row = async (live: boolean) => {
+        const host = document.createElement('main');
+        const panel = createAgentPanel({ host, agent: () => live ? current() : null,
+          load: async () => ({ events: [] }), render: () => [], openMain: vi.fn(), working: () => false });
+        panel.update('parent-session', [(await store.getSession(session.id))!]);
+        panel.show();
+        return host.querySelector('.agent-panel-row')?.textContent;
+      };
+      send().rollback();
+      expect(await row(true)).toContain('Initial');
+      expect(await row(true)).not.toContain('[Role: explorer');
+      send().commit();
+      expect(await row(true)).toContain('[Role: explorer');
+      await archiveWorkerAssignments(snapshotSwarm());
+      await store.flushSessions();
+      store.resetSessionStoreForTests();
+      expect(await row(false)).toContain('[Role: explorer');
+      const snapshot = snapshotSwarm();
+      resetAgentsForTests();
+      restoreSwarm(snapshot);
+      expect(await row(true)).toContain('[Role: explorer');
+    } finally {
+      Object.assign(globalThis, { document: previous });
+      dom.window.close();
+    }
+  });
+});
+
+it('uses the same size boundary when saving and loading worker assignments', async () => {
+  const { MAX_SAVED_WORKER_BRIEF } = await import('../src/shared/worker-brief.js');
+  await withWorkerStore(async store => {
+    const conversationId = 'archive-length';
+    const origin = { kind: 'worker' as const, fromSessionId: null, agentId: 'worker-1', task: 'Original' };
+    const session = await store.createSession({ conversationId, origin });
+    for (const length of [8199, 8200, 8201, MAX_SAVED_WORKER_BRIEF, MAX_SAVED_WORKER_BRIEF + 1]) {
+      const assignment = { conversationId, agentId: origin.agentId, label: 'Checks', task: 'x'.repeat(length), recordedAt: length };
+      expect(await store.recordWorkerAssignment(assignment)).toBe(length <= MAX_SAVED_WORKER_BRIEF);
+      const id = `saved-worker-${length}`;
+      const dir = path.join(tmpDir, 'sessions', id);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'meta.json'), JSON.stringify({ id, conversationId: id, origin, title: 'Original',
+        createdAt: 1, updatedAt: 1, workerAssignment: { ...assignment, conversationId: id, taskFromMessage: 'invalid' } }));
+      const loaded = await store.getSession(id);
+      expect(loaded?.title).toBe('Original');
+      expect(loaded?.workerAssignment?.task.length).toBe(length <= MAX_SAVED_WORKER_BRIEF ? length : undefined);
+      expect(loaded?.workerAssignment?.taskFromMessage).toBeUndefined();
+    }
+    expect((await store.getSession(session.id))?.workerAssignment?.task.length).toBe(MAX_SAVED_WORKER_BRIEF);
+  });
+});

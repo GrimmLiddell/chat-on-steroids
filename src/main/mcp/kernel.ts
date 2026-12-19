@@ -1612,7 +1612,7 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
     register(name, config, unchecked) {
       names.push(name);
       const readOnly = config.annotations?.readOnlyHint === true;
-      const handler: typeof unchecked = async args => reviewerRefusal(name, readOnly, args) ?? unchecked(args);
+      const handler: typeof unchecked = async args => reviewerRefusal(name, readOnly, args, surface) ?? unchecked(args);
       handlers.set(name, { description: config.description, run: async args => {
         const parsed = await config.inputSchema.safeParseAsync(args);
         if (parsed.success) return handler(parsed.data);
@@ -1678,7 +1678,7 @@ const REVIEWER_AGENT_ACTIONS = new Set(['status', 'finish']);
  * reads diffs and runs tests with them. They are not read-only, and the Settings row and AGENTS.md
  * say so rather than promising it. A call whose chat is not known is not a reviewer's.
  */
-export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown): ToolResult | null {
+export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown, surface?: SurfaceId): ToolResult | null {
   if (readOnly) return null;
   const conversationId = currentCall()?.caller.conversationId;
   const action = name === 'agents' && args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined;
@@ -1711,6 +1711,8 @@ export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown)
   const preset = workerPresetForConversation(conversationId);
   if (!preset || preset === 'general') return null;
   if (name === 'agents' && typeof action === 'string' && REVIEWER_AGENT_ACTIONS.has(action)) return null;
+  // Copied Codex ToolSpecs intentionally omit MCP annotations. Core still checks Read and the approved path.
+  if (surface === 'core' && name === 'view_image') return null;
   if (preset === 'test-runner' && REVIEWER_TOOLS.has(name)) return null;
   logInfo(`agent preset ${preset}: ${what} refused because this role preset is restricted`);
   const article = preset === 'explorer' ? 'an' : 'a';
