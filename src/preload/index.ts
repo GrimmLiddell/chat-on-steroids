@@ -1,7 +1,7 @@
 import type { ChatGroup, ChatGroupsState } from '../shared/chat-groups.js';
 import type { DesktopAskPending } from '../shared/desktop-ask.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
-import type { ApprovalCardView } from '../shared/approval-wait.js';
+import type { ApprovalCardView, ApprovalScopeView } from '../shared/approval-wait.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -9,7 +9,7 @@ import type { TaskProgress } from '../shared/task-progress.js';
 import type { BrowserPreferences } from '../shared/browser-preferences.js';
 import type { SessionControlsView } from '../main/bridge.js';
 import type { InputAttachment } from '../shared/input.js';
-import type { UsageOverview } from '../shared/usage.js';
+import type { ModelUsage, UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
 import type { InputArgs, InputEntry } from '../main/session/input.js';
 import type { ChatgptProjectChoice, LocalProject, ProjectColor, RelatedFolderView } from '../shared/projects.js';
@@ -274,6 +274,8 @@ const api = {
   },
   attachText: (text: string) => call<InputAttachment>('sessions:attachText', { text }),
   getUsage: () => call<UsageOverview>('usage:get'),
+  /** The rows ChatGPT's page last reported, as held (any age); a cheap read for the composer chip. */
+  getUsageLimits: () => call<ModelUsage[]>('usage:limits'),
   /** Codex's and Claude Code's usage from their logs here; `fresh` skips the 30-second cache. */
   getProviderUsage: (fresh = false) => call<ProviderUsage>('usage:providers', { fresh }),
   /** Saves the Usage page as CSV through a save dialog; `divisor` is the page's token divisor. */
@@ -465,8 +467,11 @@ const api = {
   /** ChatGPT's tool approval card in this chat's page, as the app may show it (2.1.38). */
   approvalCard: (id: string) => call<ApprovalCardView | null>('sessions:approvalCard', { id }),
   /** The person's answer to that exact card; the page presses it only if the card still stands. */
-  answerApproval: (id: string, cardId: string, choice: 'allow' | 'deny') =>
-    call<{ ok: true } | { ok: false; error: string }>('sessions:answerApproval', { id, cardId, choice }),
+  answerApproval: (id: string, cardId: string, choice: 'allow' | 'deny', scope?: 'chat') =>
+    call<{ ok: true } | { ok: false; error: string }>('sessions:answerApproval', { id, cardId, choice, ...(scope ? { scope } : {}) }),
+  /** This chat's standing "Allow in this chat" choice, and the click that ends it (#2393). */
+  approvalScope: (id: string) => call<ApprovalScopeView | null>('sessions:approvalScope', { id }),
+  revokeApprovalScope: (id: string) => call<boolean>('sessions:revokeApprovalScope', { id }),
   followSessionTab: (id: string | null) => call<boolean>('sessions:followTab', { id }),
   // Stops a chat this app cannot stop in the page: every tool call it has already been proved
   // to own is refused until it is released. Returns the whole blocked set, so one press

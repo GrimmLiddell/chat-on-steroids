@@ -30,11 +30,19 @@ import type { Config } from '../src/shared/types.js';
 const recoveryBrowserWake = vi.hoisted(() => vi.fn(async (_url: string, _retry?: boolean, _background?: boolean,
   _authority?: { current(): boolean | Promise<boolean> }) => {}));
 vi.mock('../src/main/browser-startup.js', () => ({ wakeBrowserUrl: recoveryBrowserWake }));
+const pausedQueueRead = vi.hoisted(() => ({ hold: null as Promise<void> | null, entered: null as (() => void) | null }));
 // Makes the app withhold one queued input from the page, with a reason (2026-10-31).
 const withheldInput = vi.hoisted(() => ({ id: null as string | null, reason: '' }));
 vi.mock('../src/main/session/input.js', async original => {
   const real = await original<typeof import('../src/main/session/input.js')>();
-  return { ...real, queuedInputOfferBlocker: async (id: string) => id === withheldInput.id ? withheldInput.reason : real.queuedInputOfferBlocker(id) };
+  return { ...real, queuedInputOfferWait: async (id: string) => id === withheldInput.id ? { reason: 'earlier-message' as const, text: withheldInput.reason } : real.queuedInputOfferWait(id),
+    // Holds the next read of the queue open, as a slow disk does while the browser policy is being decided (#2303).
+    listInputs: async () => {
+      const rows = await real.listInputs();
+      const hold = pausedQueueRead.hold;
+      if (hold) { pausedQueueRead.hold = null; pausedQueueRead.entered?.(); await hold; }
+      return rows;
+    } };
 });
 // Holds one chat's observation write open, as a busy multi-agent run does (#1922).
 const heldRecording = vi.hoisted(() => ({ conversationId: null as string | null, release: null as (() => void) | null }));
@@ -65,7 +73,7 @@ vi.mock('electron', () => ({
 }));
 const { safeStorage } = await import('electron');
 
-const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
+const { defaultConfig, getConfig, initConfigPath, loadConfig, saveConfig } = await import('../src/main/config.js');
 const { cancelStepReview, startStepReview } = await import('../src/main/goal-reviewer.js');
 const { queueWorkerArchives, resetWorkerArchiveForTests } = await import('../src/main/worker-archive.js');
 const { initSecretsPath, resetSecretsCacheForTests, setSecret } = await import('../src/main/secrets.js');
@@ -157,6 +165,7 @@ const {
   attachSummary,
   beginContinuationDestinationSendNow,
   beginContinuationSourceSendNow,
+  abortContinuationNow,
   claimContinuationNow,
   dispatchContinuationSourceSendNow,
   commitContinuation,
@@ -1013,6 +1022,156 @@ describe('who is allowed to talk to it', () => {
     expect(browserPickupContext()).toMatch(/^wake channel (not )?connected; ChatGPT tabs 5 open, 1 discarded, 1 frozen, 0 loading, 0 in the background window, reported \d+ s ago$/);
     resetBridgeForTests();
     expect(browserPickupContext()).toMatch(/^wake channel (not )?connected; no tab report from the browser yet$/);
+  });
+
+  // #2592: the report showed the idle external Chrome's snapshot while the built-in browser was chosen.
+  describe('which browser the diagnostics report describes (#2592)', () => {
+    const snapshot = (name: string, open: number) => ({ capturedAt: Date.now(), status: { connected: true, paired: true },
+      preferences: { overwrite: true, durations: false }, tab: null, environment: { browser: { name, version: '154.0.7400.12' },
+        tabs: { open, discarded: 0, frozen: 0, loading: 0, grouped: 0, inBackgroundWindow: 0 },
+        page: { composer: true, sendArea: true, modelMenu: true, plusMenu: true, language: 'en' } } });
+    const cos = (open = 3) => request('POST', '/diagnostics', { host: 'cos', browser: 'cosbrowser1234567890', body: snapshot('CoS browser', open) });
+    const external = (open = 1) => request('POST', '/diagnostics', { host: 'browser', browser: 'chromebrowser1234567', body: snapshot('Google Chrome', open) });
+    it('reports the built-in browser when it is chosen, even when an idle Chrome answers last', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await request('GET', '/cos-browser/sign-in', { host: 'cos', browser: 'cosbrowser1234567890' })).status).toBe(200);
+      const pending = companionDiagnostics();
+      expect((await external()).status).toBe(200);
+      expect((await cos()).status).toBe(200);
+      expect((await external(2)).status).toBe(200);
+      expect((await pending)?.environment?.browser?.name).toBe('CoS browser');
+      expect(browserPickupContext()).toContain('ChatGPT tabs 3 open');
+    });
+    it('reports Chrome when Chrome is chosen, even when the built-in browser answers last', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      const pending = companionDiagnostics();
+      expect((await cos()).status).toBe(200);
+      expect((await external()).status).toBe(200);
+      expect((await pending)?.environment?.browser?.name).toBe('Google Chrome');
+    });
+    it('waits for the chosen browser instead of settling for the first one that answers', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await cos(3)).status).toBe(200);
+      let settled = false;
+      const pending = companionDiagnostics().then(value => { settled = true; return value; });
+      expect((await external()).status).toBe(200);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(settled).toBe(false);
+      expect((await cos(4)).status).toBe(200);
+      expect((await pending)?.environment?.tabs?.open).toBe(4);
+    });
+    it('falls back to the other browser when the chosen one never answers, and says so', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      // The built-in browser is there (its extension polls) but has sent no snapshot.
+      expect((await request('GET', '/cos-browser/sign-in', { host: 'cos', browser: 'cosbrowser1234567890' })).status).toBe(200);
+      const logger = await import('../src/main/logger.js');
+      const info = vi.spyOn(logger, 'logInfo');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const pending = companionDiagnostics();
+        expect((await external()).status).toBe(200);
+        await vi.advanceTimersByTimeAsync(COMPANION_DIAGNOSTICS_WAIT_MS);
+        expect((await pending)?.environment?.browser?.name).toBe('Google Chrome');
+      } finally { vi.useRealTimers(); }
+      expect(info.mock.calls.map(call => String(call[0])).filter(line => line.includes('sent no new snapshot')))
+        .toEqual(["bridge: the diagnostics report describes the external browser: the built-in one sent no new snapshot within 10 s"]);
+      info.mockRestore();
+    });
+    it('prefers a newer snapshot of the other browser over an older one of the chosen browser when the wait times out', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await cos(3)).status).toBe(200);
+      expect((await external(7)).status).toBe(200);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const pending = companionDiagnostics();
+        await vi.advanceTimersByTimeAsync(COMPANION_DIAGNOSTICS_WAIT_MS);
+        expect((await pending)?.environment?.tabs?.open).toBe(7);
+      } finally { vi.useRealTimers(); }
+      // A report that was not waiting still describes the chosen browser, and so does the pickup line.
+      expect(browserPickupContext()).toContain('ChatGPT tabs 3 open');
+    });
+    it('settles a wait with nothing when the bridge is reset, but ignores an ordinary reply of the other browser', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await request('GET', '/cos-browser/sign-in', { host: 'cos', browser: 'cosbrowser1234567890' })).status).toBe(200);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        let settled = false;
+        const pending = companionDiagnostics().then(value => { settled = true; return value; });
+        expect((await external()).status).toBe(200);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBe(false);
+        resetBridgeForTests();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBe(true);
+        expect(await pending).toBeNull();
+      } finally { vi.useRealTimers(); }
+    });
+    it('reports the browser the wait began with when the selection changes during the wait', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      expect((await cos(3)).status).toBe(200);
+      const logger = await import('../src/main/logger.js');
+      const info = vi.spyOn(logger, 'logInfo');
+      const pending = companionDiagnostics();
+      // The person switches to the built-in browser, whose older snapshot is still stored, before Chrome replies.
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await external(7)).status).toBe(200);
+      const report = await pending;
+      expect(report?.environment?.browser?.name).toBe('Google Chrome');
+      expect(report?.environment?.tabs?.open).toBe(7);
+      expect(info.mock.calls.map(call => String(call[0])).filter(line => line.includes('just sent')))
+        .toEqual(['bridge: the diagnostics report uses the snapshot the external browser just sent']);
+      info.mockRestore();
+    });
+    it('does not wait for the deadline when the built-in browser is chosen but absent', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        let settled = false;
+        const pending = companionDiagnostics().then(value => { settled = true; return value; });
+        expect((await external(5)).status).toBe(200);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBe(true);
+        expect((await pending)?.environment?.tabs?.open).toBe(5);
+      } finally { vi.useRealTimers(); }
+    });
+    it('keeps one snapshot per host for extensions that send no browser id', async () => {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await request('POST', '/diagnostics', { host: 'cos', body: snapshot('CoS browser', 3) })).status).toBe(200);
+      expect((await request('POST', '/diagnostics', { host: 'browser', body: snapshot('Google Chrome', 1) })).status).toBe(200);
+      expect(browserPickupContext()).toContain('ChatGPT tabs 3 open');
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      expect(browserPickupContext()).toContain('ChatGPT tabs 1 open');
+    });
+    it('says in one line each what a report waits for, what it skips and when nothing is present', async () => {
+      const logger = await import('../src/main/logger.js');
+      const info = vi.spyOn(logger, 'logInfo');
+      const lines = () => info.mock.calls.map(call => String(call[0])).filter(line => line.includes('diagnostics report'));
+      resetBridgeForTests();
+      await companionDiagnostics();
+      expect(lines()).toEqual(['bridge: the diagnostics report was asked for with no browser present; it uses the newest stored snapshot (none)']);
+      info.mockClear();
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      expect((await request('GET', '/cos-browser/sign-in', { host: 'cos', browser: 'cosbrowser1234567890' })).status).toBe(200);
+      const pending = companionDiagnostics();
+      expect((await external()).status).toBe(200);
+      expect((await cos()).status).toBe(200);
+      await pending;
+      expect(lines()).toEqual([
+        'bridge: the diagnostics report waits for a snapshot of the built-in browser',
+        'bridge: the diagnostics report skipped a snapshot of the external browser while it waits for the built-in one',
+        'bridge: the diagnostics report uses the snapshot the built-in browser just sent']);
+      info.mockRestore();
+    });
   });
 
   // The page re-reads a missing model picker after five seconds before it calls it changed, so the report must
@@ -5937,6 +6096,56 @@ describe('releasing a handoff click ChatGPT never received', () => {
       vi.useRealTimers();
     }
   });
+  it('does not release an armed Send when the recorder already has its exact handoff marker', async () => {
+    vi.useFakeTimers();
+    try {
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad04';
+      const token = await armed(conversationId, 'm-before');
+      const dispatchedAt = continuationByToken(token)!.sourceSend.dispatchedAt!;
+      // The independent journal arrived, but the separate source-message checkpoint did not.
+      const recorded = await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: `[[CLF-HANDOFF:${token}]]\n\nwrite the brief`, messageId: 'accepted-handoff' }
+      ] } });
+      expect(recorded.status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'accepted-handoff' });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000)).status).toBe(409);
+      expect(continuationByToken(token)?.sourceSend.state).toBe('sent');
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'accepted-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'accepted-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses a replacement Send when the receipt arrives after release, and accepts the late checkpoint', async () => {
+    vi.useFakeTimers();
+    try {
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad05';
+      const token = await armed(conversationId, 'm-before');
+      const dispatchedAt = continuationByToken(token)!.sourceSend.dispatchedAt!;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000)).status).toBe(200);
+      const premature = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-handoff' } });
+      expect(premature.status).toBe(409);
+      expect(premature.body.error).toBe('source_receipt_unconfirmed');
+      // A draft encountered on the replacement attempt cannot prove that the
+      // earlier armed click never landed. Keep its token for the late receipt.
+      const lost = await request('POST', '/compact', { body: { conversationId, token, sourceLost: true, sourceError: 'Existing draft' } });
+      expect(lost.status).toBe(409);
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', askedAt: dispatchedAt });
+      expect((await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: `[[CLF-HANDOFF:${token}]]\n\nwrite the brief`, messageId: 'late-handoff' }
+      ] } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-handoff' });
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceDispatch: true, before: 'm-before' } })).status).toBe(409);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'invented-receipt' } })).status).toBe(409);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 /**
@@ -5969,6 +6178,118 @@ describe('capturing a sent handoff from the recorder', () => {
     { kind: 'turn_end', time: Date.now(), turnId, outcome: 'completed' }
   ];
 
+  it.each([true, false])('captures the completed journal handoff without a second page checkpoint (initial page checkpoint=%s)', async bound => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    const compact = (body: Record<string, unknown>) => request('POST', '/compact', { body: { conversationId, token, ...body } });
+    if (bound) expect((await compact({ sourceMessageId: anchor })).body).toMatchObject({ bound: true });
+    const observations = generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF);
+    // The journal and lifecycle may land in different requests.
+    expect((await request('POST', '/events', { body: { conversationId, events: observations.slice(0, -1) } })).status).toBe(200);
+    expect(continuationByToken(token)?.state).toBe('awaiting-summary');
+    expect((await request('POST', '/events', { body: { conversationId, events: observations.slice(-1) } })).status).toBe(200);
+    const captured = continuationByToken(token);
+    expect(captured).toMatchObject({ state: 'awaiting-chat', sourceSend: { state: 'sent', messageId: anchor } });
+    expect(captured?.handoffId).toBeTruthy();
+    expect((await sessionStoreModule.readHandoff(sessionId, captured!.handoffId!))?.text).toContain(SAMPLE_BRIEF);
+    expect((await compact({ sourceMessageId: anchor })).body).toMatchObject({ bound: true, stored: true, handoffId: captured!.handoffId });
+    expect((await request('POST', '/events', { body: { conversationId, events: observations } })).status).toBe(200);
+    expect(continuationByToken(token)?.handoffId).toBe(captured!.handoffId);
+    expect(pendingCommands().filter(entry => entry.what === `resume:${sessionId}`)).toHaveLength(1);
+  });
+
+  it('keeps the native placement for a source checkpoint after a terminal journal arrives first', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, anchor } = await sentHandoff(conversationId);
+    expect((await request('POST', '/events', { body: { conversationId,
+      events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } })).status).toBe(200);
+    expect(opened).toEqual([]);
+    const receipt = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(receipt.body).toMatchObject({ stored: true, placement: { homeConversationId: conversationId } });
+    expect(opened).toEqual([]);
+  });
+
+  it('does not hand the same journal placement to a later checkpoint after maintenance collected it', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const browser = 'a'.repeat(32);
+    const { token, anchor } = await sentHandoff(conversationId);
+    await request('POST', '/status', { browser, body: { openConversations: [conversationId] } });
+    expect((await request('POST', '/events', { browser, body: { conversationId,
+      events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } })).status).toBe(200);
+    const maintenance = await request('POST', '/status', { browser, body: { openConversations: [conversationId] } });
+    expect(maintenance.body.placement).toMatchObject({ homeConversationId: conversationId });
+    const receipt = await request('POST', '/compact', { browser, body: { conversationId, token, sourceMessageId: anchor } });
+    expect(receipt.body).toMatchObject({ stored: true, placement: null });
+    expect(opened).toEqual([]);
+  });
+
+  it.each(['newer question', 'cancel', 'progress', 'block'] as const)('revalidates a journal brief after a competing %s', async action => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    const gate = faultGate();
+    const save = sessionStoreModule.saveHandoff;
+    const held = vi.spyOn(sessionStoreModule, 'saveHandoff').mockImplementationOnce(async handoff => {
+      await gate.hold();
+      await save(handoff);
+    });
+    const capture = request('POST', '/events', { body: { conversationId, events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } });
+    const checkpoint = (body: Record<string, unknown>) => request('POST', '/compact', { body: { conversationId, token, ...body } });
+    try {
+      expect(await Promise.race([gate.entered.then(() => 'preparing'), capture.then(() => 'returned')])).toBe('preparing');
+      if (action === 'cancel') expect((await checkpoint({ cancel: true })).status).toBe(200);
+      else if (action === 'progress') expect(await recordProgress(sessionId, 'handoff-proof-race', 'Local progress.')).not.toBeNull();
+      else if (action === 'block') setChatBlocked(conversationId, true);
+      else expect((await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), messageId: 'new-question', text: 'Do a different task now.' }
+      ] } })).status).toBe(200);
+    } finally {
+      gate.release();
+      await capture;
+      held.mockRestore();
+      if (action === 'block') setChatBlocked(conversationId, false);
+    }
+    expect(continuationByToken(token)).toMatchObject({
+      state: action === 'cancel' ? 'aborted' : 'awaiting-summary', handoffId: null
+    });
+    expect((await getSession(sessionId))?.lastHandoffId).toBeFalsy();
+    expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
+    if (action === 'block') {
+      expect(getLog().some(entry => entry.message.includes('journal handoff postponed at commit: chat is blocked'))).toBe(true);
+    }
+    if (action === 'progress') {
+      expect((await checkpoint({ sourceMessageId: anchor })).body).toMatchObject({ bound: true, stored: true });
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', handoffId: expect.any(String) });
+      expect(pendingCommands().filter(entry => entry.what === `resume:${sessionId}`)).toHaveLength(1);
+    }
+  });
+
+  it.each(['pending', 'ambiguous', 'short', 'blocked', 'running tool'] as const)(
+    'retains the source ticket when its recorded brief is %s', async scenario => {
+      await pair();
+      const conversationId = randomUUID();
+      const { token, sessionId, anchor } = await sentHandoff(conversationId);
+      const events = generation('handoff-turn', 'assistant-final', scenario === 'short' ? 'Too short.' : SAMPLE_BRIEF);
+      if (scenario === 'pending') events.pop();
+      if (scenario === 'ambiguous') events.push(...generation('second-turn', 'second-final', SAMPLE_BRIEF));
+      const report = async () => expect((await request('POST', '/events', { body: { conversationId, events } })).status).toBe(200);
+      if (scenario === 'running tool') {
+        const { emptyEvidence, trackInFlight } = await import('../src/main/mcp/call-context.js');
+        await trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null, evidence: emptyEvidence(),
+          caller: { conversationId, sessionId, requestId: null, transportKey: null } }, report);
+      } else {
+        if (scenario === 'blocked') setChatBlocked(conversationId, true);
+        try { await report(); }
+        finally { if (scenario === 'blocked') setChatBlocked(conversationId, false); }
+      }
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null,
+        sourceSend: { state: 'sent', messageId: anchor } });
+      expect(pendingCommands().some(entry => entry.what === 'resume:' + sessionId)).toBe(false);
+    });
+
   it('does not give two successive handoff tokens the same generation', async () => {
     await pair();
     const conversationId = randomUUID();
@@ -5989,6 +6310,22 @@ describe('capturing a sent handoff from the recorder', () => {
     expect((await sessionStoreModule.readHandoffResponse(sessionId, conversationId, 'new-anchor', token)).status).not.toBe('complete');
     expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null });
     expect(continuationByToken(oldToken)?.state).toBe('aborted');
+    expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
+  });
+
+  it('does not recover a cancelled token or compact after a newer native question', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    await request('POST', '/events', { body: { conversationId, events: [
+      ...generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF),
+      { kind: 'user_message', time: Date.now(), messageId: 'new-question', text: 'Please do another task first.' }
+    ] } });
+    expect(continuationByToken(token)?.state).toBe('awaiting-summary');
+    await request('POST', '/compact', { body: { conversationId, cancel: true } });
+    await request('POST', '/events', { body: { conversationId, events: generation('late-generation', 'late-final', SAMPLE_BRIEF) } });
+    expect(continuationByToken(token)?.state).toBe('aborted');
     expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
   });
 
@@ -6358,6 +6695,307 @@ describe('delivering a bootstrap', () => {
       expect(expired.closableConversations).toEqual([settled]);
       expect(expired.retiredConversations).toEqual([]);
     } finally { clock.mockRestore(); }
+  });
+
+  describe('opt-in idle page closer (#2303)', () => {
+    const turn = async (id: string, open = false) => {
+      await request('POST', '/events', { body: { conversationId: id, events: [
+        { kind: 'turn_start', time: Date.now(), turnId: `turn-${id}` },
+        ...(open ? [] : [{ kind: 'turn_end', time: Date.now(), turnId: `turn-${id}`, outcome: 'completed' }])
+      ] } });
+    };
+    const withSetting = async (minutes: number, work: () => Promise<void>) => {
+      const previous = getConfig();
+      await saveConfig({ ...previous, ui: { ...previous.ui, idlePageCloseMinutes: minutes } });
+      try { await work(); } finally { await saveConfig(previous); }
+    };
+    const open = async (ids: string[]) => (await request('POST', '/status', { body: { openConversations: ids } })).body;
+    const chat = (n: number) => `bbbbbbbb-2303-4222-8333-${String(n).padStart(12, '0')}`;
+
+    it('is off by default: an hour-idle chat of the user keeps its page', async () => {
+      await pair();
+      const id = chat(1);
+      await turn(id);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000);
+      try {
+        const status = await open([id]);
+        expect(status.closableConversations).not.toContain(id);
+        expect(status.userIdleConversations).toEqual([]);
+        expect(status.userIdleCloseAfterMs).toBe(0);
+      } finally { clock.mockRestore(); }
+    });
+
+    it('grants a quiet chat only after the chosen time, and a chat the user resumed into too', async () => {
+      await pair();
+      const quiet = chat(2);
+      const resumed = chat(3);
+      await turn(quiet);
+      const session = await createSession({ conversationId: resumed, title: 'Long project' });
+      const { setSessionOrigin } = await import('../src/main/session/store.js');
+      await setSessionOrigin(session.id, { kind: 'resume', fromSessionId: session.id, agentId: null, task: '' }, 'Resumed: Long project');
+      await turn(resumed);
+      await withSetting(30, async () => {
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 29 * 60_000);
+        try {
+          const early = await open([quiet, resumed]);
+          expect(early.closableConversations).toEqual([]);
+          clock.mockReturnValue(now + 31 * 60_000);
+          const late = await open([quiet, resumed]);
+          expect(late.userIdleCloseAfterMs).toBe(30 * 60_000);
+          expect(late.userIdleConversations).toEqual([quiet, resumed].sort());
+          expect(late.closableConversations).toEqual([quiet, resumed].sort());
+          expect(late.managedConversations).not.toContain(quiet);
+          // A chat no browser shows, and one the app never recorded, are not this feature's business.
+          expect((await open([chat(99)])).closableConversations).toEqual([]);
+        } finally { clock.mockRestore(); }
+      });
+    });
+
+    it('keeps the page of a chat that finished a turn while the policy was still reading the queue', async () => {
+      await pair();
+      const id = chat(11);
+      await turn(id);
+      await withSetting(30, async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+        const gate = faultGate();
+        let status: ReturnType<typeof open> | null = null;
+        try {
+          pausedQueueRead.hold = gate.hold();
+          const reached = new Promise<void>(resolve => { pausedQueueRead.entered = resolve; });
+          status = open([id]);
+          await reached;
+          // The chat is idle in the snapshot the policy already took; a turn now completes.
+          await request('POST', '/events', { body: { conversationId: id, events: [
+            { kind: 'turn_start', time: Date.now(), turnId: 'turn-while-paused' },
+            { kind: 'turn_end', time: Date.now(), turnId: 'turn-while-paused', outcome: 'completed' }
+          ] } });
+          gate.release();
+          const reply = await status;
+          expect(reply.userIdleConversations).not.toContain(id);
+          expect(reply.closableConversations).not.toContain(id);
+        } finally {
+          // Whatever failed above, the held queue read must be let go and the started request settled before shared state is restored.
+          gate.release();
+          await status?.catch(() => undefined);
+          clock.mockRestore();
+          pausedQueueRead.hold = null;
+          pausedQueueRead.entered = null;
+        }
+      });
+    });
+
+    it('does not count the creation of a session as work: a recorded chat with no turn, tool call or message is kept', async () => {
+      await pair();
+      const id = chat(12);
+      expect((await request('POST', '/events', { body: { conversationId: id, events: [] } })).body.sessionId).toBeTruthy();
+      await withSetting(30, async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+        try {
+          const status = await open([id]);
+          expect(status.userIdleConversations).not.toContain(id);
+          expect(status.closableConversations).not.toContain(id);
+          expect(getLog().map(entry => entry.message).find(message => message.startsWith('idle pages:') && message.includes(id)))
+            .toMatch(/no recorded work/);
+        } finally { clock.mockRestore(); }
+      });
+    });
+
+    describe('Compact & Resume (#1012)', () => {
+      const brief = 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4);
+      const lines = () => getLog().map(entry => entry.message).filter(message => message.startsWith('idle pages:'));
+      const later = async (work: () => Promise<void>) => withSetting(30, async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+        try { await work(); } finally { clock.mockRestore(); }
+      });
+      /** The chat a resume opens, as the recorder stamps it before the move is committed. */
+      const shadowIn = async (conversationId: string, fromSessionId: string) => {
+        const { setSessionOrigin } = await import('../src/main/session/store.js');
+        const shadow = await createSession({ conversationId, title: 'Resumed' });
+        await setSessionOrigin(shadow.id, { kind: 'resume', fromSessionId, agentId: null, task: '' }, 'Resumed');
+        await turn(conversationId);
+      };
+
+      it('keeps the page of the new chat while its Compact & Resume is open, and releases it once the ticket is finished', async () => {
+        await pair();
+        const from = chat(21);
+        const to = chat(22);
+        const { sessionId, token: ticket } = await automaticCompactedSession(from, brief);
+        expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
+        await shadowIn(to, sessionId);
+        try {
+          await later(async () => {
+            const held = await open([from, to]);
+            expect(held.userIdleConversations).not.toContain(to);
+            expect(held.closableConversations).not.toContain(to);
+            // The source chat is read by the same ticket and stays held too.
+            expect(held.userIdleConversations).not.toContain(from);
+            expect(lines().find(line => line.includes(to))).toMatch(/Compact & Resume/);
+            expect(await abortContinuationNow(ticket, 'test: the ticket is finished')).toBe(true);
+            const finished = await open([from, to]);
+            expect(finished.userIdleConversations).toContain(to);
+          });
+        } finally { await abortContinuationNow(ticket, 'test cleanup'); }
+      });
+
+      it('keeps the page of the chat that already holds the marked brief, before the move is committed', async () => {
+        await pair();
+        const from = chat(23);
+        const to = chat(24);
+        const { beginContinuationDestinationSendNow, dispatchContinuationDestinationSendNow, bindContinuationDestinationMessageNow } =
+          await import('../src/main/session/continuation.js');
+        // B is a chat the app recorded on its own, with no resume stamp at all.
+        await turn(to);
+        const { token: ticket } = await automaticCompactedSession(from, brief);
+        expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
+        expect((await beginContinuationDestinationSendNow(ticket))?.allowed).toBe(true);
+        expect(await dispatchContinuationDestinationSendNow(ticket)).toBe(true);
+        expect(await bindContinuationDestinationMessageNow(ticket, to, 'm-resume-bootstrap')).toBe(true);
+
+        try {
+          await later(async () => {
+            expect((await open([from, to])).userIdleConversations).not.toContain(to);
+            expect(lines().find(line => line.includes(to))).toMatch(/Compact & Resume/);
+          });
+        } finally { await abortContinuationNow(ticket, 'test cleanup'); }
+      });
+
+      it('after an aborted attempt and a retry from the same session, protects only the current destination', async () => {
+        await pair();
+        const from = chat(27);
+        const old = chat(28);
+        const current = chat(29);
+        const { sessionId, token: first } = await automaticCompactedSession(from, brief);
+        expect(await claimContinuationNow(first, 'page-b')).not.toBeNull();
+        await shadowIn(old, sessionId);
+        expect(await abortContinuationNow(first, 'test: the first attempt is given up')).toBe(true);
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+        let second = '';
+        try {
+          second = (await openContinuationNow(sessionId, from, true)).token;
+          expect(await attachSummary(second, `${brief}\n\n${SAMPLE_BRIEF}`)).not.toBeNull();
+          expect(await claimContinuationNow(second, 'page-c')).not.toBeNull();
+          await shadowIn(current, sessionId);
+        } finally { clock.mockRestore(); }
+        try {
+          await later(async () => {
+            const status = await open([from, old, current]);
+            expect(status.userIdleConversations).toContain(old);
+            expect(status.userIdleConversations).not.toContain(current);
+            expect(status.userIdleConversations).not.toContain(from);
+          });
+        } finally { await abortContinuationNow(second, 'test cleanup'); }
+      });
+
+      it('after a restart in the middle, still protects the new chat, and releases it when the ticket is finished', async () => {
+        await pair();
+        const from = chat(30);
+        const to = chat(31);
+        const { sessionId, token: ticket } = await automaticCompactedSession(from, brief);
+        expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
+        await shadowIn(to, sessionId);
+        const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+        expect(snapshot?.entries.some(entry => entry.token === ticket)).toBe(true);
+        await withSetting(30, async () => {
+          resetBridgeForTests();
+          await pair();
+          await restoreContinuations(snapshot!);
+          await loadConfig();
+          expect(getConfig().ui.idlePageCloseMinutes).toBe(30);
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+          try {
+            const restored = await open([from, to]);
+            expect(restored.closableConversations).not.toContain(to);
+            expect(restored.closableConversations).not.toContain(from);
+            expect(await abortContinuationNow(ticket, 'test: the ticket is finished')).toBe(true);
+            expect((await open([from, to])).closableConversations).toContain(to);
+          } finally { clock.mockRestore(); await abortContinuationNow(ticket, 'test cleanup'); }
+        });
+      });
+
+      it('treats the new chat like the user\'s other chats once the move is committed', async () => {
+        await pair();
+        const from = chat(25);
+        const to = chat(26);
+        const { token: ticket } = await automaticCompactedSession(from, brief);
+        expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
+        expect(await commitContinuation(ticket, to)).toBe(true);
+        await turn(to);
+        await later(async () => {
+          const status = await open([from, to]);
+          expect(status.userIdleConversations).toContain(to);
+          expect(status.userIdleConversations).not.toContain(from);
+        });
+      });
+    });
+
+    it('keeps the page of a chat whose turn is still open, however long ago it started', async () => {
+      await pair();
+      const running = chat(4);
+      await turn(running, true);
+      await withSetting(30, async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 3_600_000);
+        try {
+          const status = await open([running]);
+          expect(status.closableConversations).not.toContain(running);
+          expect(status.userIdleConversations).not.toContain(running);
+        } finally { clock.mockRestore(); }
+      });
+    });
+
+    it('keeps the page of a chat with a queued message, and grants it again once the queue is empty', async () => {
+      await pair();
+      const input = await import('../src/main/session/input.js');
+      input.resetInputForTests();
+      await writeDurableNow('session-input', []);
+      const id = chat(5);
+      await turn(id);
+      const session = (await findSessionByConversation(id))!;
+      try {
+        await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Next step', mode: 'after-turn',
+          dueAt: Date.now() + 3_600_000, model: null, reasoningEffort: null });
+        await withSetting(30, async () => {
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+          try {
+            expect((await open([id])).userIdleConversations).not.toContain(id);
+            input.resetInputForTests();
+            await writeDurableNow('session-input', []);
+            expect((await open([id])).userIdleConversations).toContain(id);
+          } finally { clock.mockRestore(); }
+        });
+      } finally { input.resetInputForTests(); await writeDurableNow('session-input', []); }
+    });
+
+    it("keeps the page that shows ChatGPT's approval card", async () => {
+      await pair();
+      const id = chat(6);
+      await turn(id);
+      await withSetting(30, async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+        try {
+          expect((await request('GET', `/activity?conversationId=${id}&generating=0&approval=1`)).status).toBe(200);
+          expect((await open([id])).userIdleConversations).not.toContain(id);
+        } finally { clock.mockRestore(); }
+      });
+    });
+
+    it('says once in the log why an idle page stays open and once that it may close', async () => {
+      await pair();
+      const closing = chat(7);
+      const kept = chat(8);
+      await turn(closing);
+      await turn(kept, true);
+      await withSetting(30, async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 3_600_000);
+        try {
+          for (let poll = 0; poll < 3; poll++) await open([closing, kept]);
+          const lines = getLog().map(entry => entry.message).filter(message => message.startsWith('idle pages:'));
+          expect(lines.filter(line => line.includes(closing))).toHaveLength(1);
+          expect(lines.filter(line => line.includes(kept))).toHaveLength(1);
+          expect(lines.find(line => line.includes(kept))).toMatch(/turn of it is still open/);
+        } finally { clock.mockRestore(); }
+      });
+    });
   });
 
   it('projects the proven worker opening even beyond the activity cursor, never a later visible question', async () => {
@@ -11247,6 +11885,20 @@ describe('a command that runs out of time says how far its page got', () => {
     const lines = getLog().filter(entry => entry.message.includes(`model selection command=${bootstrap.id}`));
     expect(lines).toHaveLength(1);
     expect(lines[0]!.message).toContain('"skippedVersions":["6.1 Sol"]');
+  });
+
+  // #2571: the shown Instant fallback was accepted although the native reasoning control kept another value.
+  it('logs a confirmed model selection that accepted the locked Instant fallback', async () => {
+    await pair();
+    spawn({ workers: [{ task: 'write the audit' }], caller: { conversationId: PRIME_CHAT } });
+    const bootstrap = await redeem(); await step(bootstrap.id, 'model');
+    const fallback = { model: 'gpt-instant-fallback', effort: 'none' };
+    const confirmed = pickerTrace({ phase: 'close', outcome: 'confirmed', closed: true, lockedFallback: true,
+      selected: fallback, after: fallback, resolved: fallback });
+    expect((await request('POST', '/commands/step', { body: { id: bootstrap.id, client: 'tab-1', step: 'model-diagnostic', modelSelection: confirmed } })).body.ok).toBe(true);
+    const lines = getLog().filter(entry => entry.message.includes(`model selection command=${bootstrap.id}`));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.message).toContain('"lockedFallback":true');
   });
 
   // #1086 (2.1.41, Windows VM under load): pages reported "sending the task" and the app gave the workers
@@ -20051,7 +20703,7 @@ describe('the goal loop over the bridge', () => {
         expect((await request('GET', '/status')).body.repairs?.some((repair: { conversationId: string }) => repair.conversationId === chat) ?? false).toBe(false);
       }
       expect(getLog().filter(entry => entry.message.includes(`next automation/input step in ${chat} is not offered to the page`)).map(entry => entry.message)).toEqual([
-        `bridge: next automation/input step in ${chat} is not offered to the page — an earlier queued message of this chat (x) goes first; no reload is spent on it`
+        `bridge: next automation/input step in ${chat} is not offered to the page — [earlier-message] an earlier queued message of this chat (x) goes first; no reload is spent on it`
       ]);
       expect((await input.listInputs()).find(entry => entry.id === id)?.pickupRecovery).toBeUndefined();
       // Once the gate opens, the ordinary pickup schedule takes over again.
@@ -22040,7 +22692,7 @@ describe('a message the send check holds', () => {
       expect((await claim()).body.input).toBeNull();
       expect((await claim()).body.input).toBeNull();
       const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.includes(row.id));
-      expect(lines).toEqual([`send check: fresh-turn ${row.id} attempt 1 still held until ${new Date(nextAt).toISOString()} (one at a time); a page asked to send it`]);
+      expect(lines).toEqual([`input ${row.id} waits: [send-check] fresh-turn attempt 1 still held until ${new Date(nextAt).toISOString()} (one at a time); a page asked to send it`]);
     } finally {
       info.mockRestore();
       await saveConfig(suiteConfig);

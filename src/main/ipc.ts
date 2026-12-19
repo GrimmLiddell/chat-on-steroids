@@ -6,7 +6,7 @@ import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { registerWorkspaceTerminalIpc } from './workspace-terminal-ipc.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
-import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
+import { approvalCardView, approvalScopeFor, grantApprovalScope, requestApprovalAnswer, revokeApprovalScope } from './approval-wait.js';
 import { registerDictationIpc } from './dictation.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
 import { setStopNoticeTranslations } from './stuck-notice.js';
@@ -39,7 +39,8 @@ import { stageInputAttachment, stageInputAttachments, type AttachmentSource } fr
 import { recordDeliveredInput, recordedInputImage } from './session/input-history.js';
 import { UI_BASE_ZOOM } from './window-layout.js';
 import { paintWindowTheme } from './theme.js';
-import { usageOverview } from './session/usage.js';
+import { reportedUsageLimits, usageOverview } from './session/usage.js';
+import { usageChipState } from '../shared/usage-chip.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
 import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, forgetOwnSent, type InputEntry } from './session/input.js';
@@ -59,7 +60,7 @@ import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, retireDe
 import { isSessionRemoving, withSessionRemoval } from './session/removal.js';
 import { wakeBrowserUrl } from './browser-startup.js';
 import { registerPluginIpc } from './plugins-ipc.js';
-import { deletePet, importPet, loadPetAsset, petLibraryState, setPetEnabled, setPetFavorite } from './pet-library.js';
+import { deletePet, importPet, loadPetAsset, petLibraryState, petPositions, setPetEnabled, setPetFavorite, setPetPosition } from './pet-library.js';
 import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
 import { petOverlayControlState, refreshPetOverlayActivities, refreshPetOverlayAppearance, setPetOverlayVisible } from './pet-overlay.js';
 import { confirmedPluginSchemas, pluginRefreshPublications, pluginRefreshStatuses, onPluginRefreshChange, pluginRefreshUnreadable, resetPluginRefreshLedger } from './plugin-refresh.js';
@@ -308,8 +309,10 @@ const settingsPatch = z.object({
     turnNotifications: z.boolean().optional(),
     sounds: z.boolean().optional(),
     rotateTurnMinutes: z.number().int().min(0).max(120).optional(),
+    idlePageCloseMinutes: z.number().int().min(0).max(1440).optional(),
     rotateStopFallback: z.boolean().optional(),
     localAppUsage: z.boolean().optional(),
+    composerUsageChip: z.boolean().optional(),
     keepAwake: z.boolean().optional(),
     keepScreenAwake: z.boolean().optional(),
     privacyScreenshots: z.boolean(),
@@ -567,9 +570,11 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       turnNotifications: pick(current.ui.turnNotifications, base.ui.turnNotifications, wanted.ui.turnNotifications),
       sounds: pick(current.ui.sounds === true, base.ui.sounds === true, wanted.ui.sounds ?? current.ui.sounds === true),
       rotateTurnMinutes: pick(current.ui.rotateTurnMinutes, base.ui.rotateTurnMinutes, wanted.ui.rotateTurnMinutes),
+      idlePageCloseMinutes: pick(current.ui.idlePageCloseMinutes ?? 0, base.ui.idlePageCloseMinutes ?? 0, wanted.ui.idlePageCloseMinutes ?? 0),
       // On unless false (2.1.49): a missing value is the default, on.
       rotateStopFallback: pick(current.ui.rotateStopFallback !== false, base.ui.rotateStopFallback !== false, wanted.ui.rotateStopFallback ?? current.ui.rotateStopFallback !== false),
       localAppUsage: pick(current.ui.localAppUsage, base.ui.localAppUsage, wanted.ui.localAppUsage),
+      composerUsageChip: pick(current.ui.composerUsageChip === true, base.ui.composerUsageChip === true, wanted.ui.composerUsageChip ?? current.ui.composerUsageChip === true),
       keepAwake: pick(current.ui.keepAwake, base.ui.keepAwake, wanted.ui.keepAwake),
       keepScreenAwake: pick(current.ui.keepScreenAwake, base.ui.keepScreenAwake, wanted.ui.keepScreenAwake),
       privacyScreenshots: pick(
@@ -892,6 +897,21 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return buildState();
   });
   handle('usage:get', () => usageOverview());
+  // The composer chip's read: the rows already held, no request to ChatGPT. The decision of what
+  // the chip may show is logged once per change, not once per poll.
+  let chipLogged = '';
+  handle('usage:limits', async () => {
+    const rows = reportedUsageLimits();
+    const state = usageChipState(rows, Date.now());
+    const key = state.kind === 'fresh' ? `fresh:${state.windows.length}` : state.kind;
+    if (key !== chipLogged) {
+      chipLogged = key;
+      logInfo(state.kind === 'fresh' ? `usage chip: showing ${state.windows.length} window(s) from ChatGPT's reading`
+        : state.kind === 'stale' ? 'usage chip: showing only when it was last seen, no percentage, because the reading is older than 10 minutes or its window has reset'
+          : "usage chip: hidden, ChatGPT's page has not reported a percentage window");
+    }
+    return rows;
+  });
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
   handle('usage:export', (payload) => {
@@ -1133,7 +1153,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (lateError) throw lateError;
     return state;
   };
-  handle('settings:save', async payload => saveSettings(settingsSave.parse(payload)));
+  handle('settings:save', async payload => {
+    const parsed = settingsSave.safeParse(payload);
+    if (!parsed.success) {
+      // A refusal the person caused by an out-of-range time is the app's decision; say which field and that the saved value stays.
+      if (parsed.error.issues.some(issue => issue.path.includes('idlePageCloseMinutes'))) {
+        logWarn('settings: refused the idle page closer time because it is not a whole number from 0 to 1440; the saved time is unchanged');
+      }
+      throw parsed.error;
+    }
+    return saveSettings(parsed.data);
+  });
 
   // Settings backup. The file is read and checked in the main process; the renderer sees only a
   // summary and a token, and saved keys never cross to it. Errors are sentences it translates.
@@ -1386,6 +1416,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return { from, fromGroup, groups, summaries };
   });
   handle('pets:list', async () => petLibraryState());
+  handle('pets:positions', async () => petPositions());
+  handle('pets:position', async payload => {
+    const { id, x, y } = z.object({ id: z.string().min(1).max(100), x: z.number().finite(), y: z.number().finite() }).strict().parse(payload);
+    setPetPosition(id, x, y);
+    return null;
+  });
   handle('pets:overlayState', async () => petOverlayControlState());
   handle('pets:overlayVisible', async payload => {
     const { visible } = z.object({ visible: z.boolean() }).strict().parse(payload);
@@ -2435,17 +2471,30 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return conversationId ? approvalCardView(conversationId) : null;
   });
   handle('sessions:answerApproval', async (payload) => {
-    const { id, cardId, choice } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']) })
-      .strict().parse(payload);
+    const { id, cardId, choice, scope } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']), scope: z.literal('chat').optional() })
+      .strict().refine(value => value.scope === undefined || value.choice === 'allow').parse(payload);
     const conversationId = (await getSession(id))?.conversationId;
     if (!conversationId) return { ok: false as const, error: 'no_card' as const };
-    const answer = requestApprovalAnswer(conversationId, cardId, choice);
+    // "Allow in this chat" is the person's click on this one card; see grantApprovalScope for what it covers.
+    const answer = scope ? grantApprovalScope(conversationId, cardId, Date.now(), logInfo) : requestApprovalAnswer(conversationId, cardId, choice);
     if (answer.ok) {
-      logInfo(`approval card: the user chose ${choice} in the app for ${conversationId}`);
+      logInfo(`approval card: the user chose ${choice}${scope ? ' for this chat' : ''} in the app for ${conversationId}`);
       notifyBrowserActivity(conversationId);
       return { ok: true as const };
     }
     return answer;
+  });
+
+  // The chat's standing "Allow in this chat" choice, and the one click that ends it (#2393).
+  handle('sessions:approvalScope', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const conversationId = (await getSession(id))?.conversationId;
+    return conversationId ? approvalScopeFor(conversationId, Date.now(), logInfo) : null;
+  });
+  handle('sessions:revokeApprovalScope', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const conversationId = (await getSession(id))?.conversationId;
+    return conversationId ? revokeApprovalScope(conversationId, logInfo) : false;
   });
 
   // Selecting a chat in the app selects its tab in the Background chats window (#1249). Only

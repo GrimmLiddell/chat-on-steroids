@@ -7453,7 +7453,7 @@
     const card = CLF_DOM.approvalCard();
     if (!card) return null;
     if (!approvalCardIds.has(card.node)) approvalCardIds.set(card.node, crypto.randomUUID());
-    return { id: approvalCardIds.get(card.node), lines: card.lines, allow: card.allow, node: card.node };
+    return { id: approvalCardIds.get(card.node), lines: card.lines, allow: card.allow, more: card.more === true, node: card.node };
   }
   function answerApproval(answer) {
     if (!answer || typeof answer.token !== 'string' || approvalTokensDone.has(answer.token)) return;
@@ -7494,7 +7494,7 @@
         // ChatGPT's own approval card: the turn waits for a person, so the app tells them and
         // shows its words, and an answer given in the app comes back on this same feed.
         approval: Boolean(approvalCard),
-        ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow } } : {}),
+        ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow, more: approvalCard.more } } : {}),
         ...(sentResult ? { approvalResult: sentResult } : {})
       });
       if (sentResult && reply && reply.ok === true && approvalResult === sentResult) approvalResult = null;
@@ -12651,7 +12651,7 @@
       ))) {
         return void (await fail(t(
           'content_bootstrap_project_open_failed',
-          'ChatGPT could not open the source Project through its native link; nothing was sent'
+          'ChatGPT could not open the source Project; nothing was sent'
         ), 'project-entry:' + projectEntryFailure));
       }
       // The provider's own SPA link consumes the opening URL. Carry this claimed command
@@ -15145,10 +15145,11 @@
     const onTarget = () => current() && cleanupCurrent() && catalogPageReady() &&
       CLF_DOM.composerText(composer) === draftText && CLF_DOM.hasComposerAttachments() === attachments;
     if (!onTarget()) return false;
-      let error;
-      const models = await CLF_DOM.inspectModelSettings(onTarget, reason => { error ??= reason; }, cleanupCurrent).catch(() => { error ??= 'inspection_failed'; return null; });
+      // The locked Instant fallback (#2571) is a note beside the first failure reason, not a reason: both reach the app.
+      let error, instantFallback = false;
+      const models = await CLF_DOM.inspectModelSettings(onTarget, reason => { if (reason === 'instant_fallback') instantFallback = true; else error ??= reason; }, cleanupCurrent).catch(() => { error ??= 'inspection_failed'; return null; });
       if (!onTarget()) return false;
-      const result = await ask({ type: 'model_catalog', nonce: message.nonce, models, error });
+      const result = await ask({ type: 'model_catalog', nonce: message.nonce, models, error, ...(instantFallback ? { instantFallback: true } : {}) });
       return result?.ok === true;
     } finally { modelCatalogBusy = false; }
   }

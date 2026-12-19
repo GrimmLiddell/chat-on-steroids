@@ -6,7 +6,9 @@ import { APP_NOTES } from '../src/shared/app-notes.js';
 const browser = vi.hoisted(() => ({ request: vi.fn(), authorize: vi.fn(), inputs: [] as Array<{ id: string; sessionId: string; finishOwner?: { turnId: string; periodic: boolean } }> }));
 vi.mock('../src/main/session/input.js', () => ({ requestBrowserDecision: browser.request, authorizeBrowserHelperRetry: browser.authorize, listInputs: async () => browser.inputs }));
 const warnings = vi.hoisted(() => [] as string[]);
-vi.mock('../src/main/logger.js', async original => ({ ...await original<typeof import('../src/main/logger.js')>(), logWarn: (line: string) => { warnings.push(line); } }));
+const infos = vi.hoisted(() => [] as string[]);
+vi.mock('../src/main/logger.js', async original => ({ ...await original<typeof import('../src/main/logger.js')>(), logWarn: (line: string) => { warnings.push(line); },
+  logInfo: (line: string) => { infos.push(line); } }));
 vi.mock('electron', () => ({
   app: { getPath: () => '', getVersion: () => '0.0.0' },
   safeStorage: {
@@ -483,6 +485,19 @@ describe('Goal decision backends', () => {
     expect(await goal.draftFastFollowup(sessionId)).toBe('Continue the next useful step');
     expect(browser.request).toHaveBeenCalledTimes(1); expect(fetch).not.toHaveBeenCalled();
   });
+  it('asks about open update_plan steps in the finish follow-up at most twice, then sends nothing', async () => {
+    const id = 'finish-open-plan';
+    const sessionId = await recording(id, 'Done\n[[COS_GOAL:COMPLETE]]');
+    const { updateSessionPlan } = await import('../src/main/session/store.js');
+    expect(await updateSessionPlan(sessionId, id, { plan: [{ step: 'Write the migration', status: 'in_progress' }] }, 1_500)).toBe(true);
+    const asked: Array<string | null> = [];
+    // The caller counts an ask once it has queued it; here every question is queued.
+    for (let turn = 0; turn < 3; turn++) asked.push(await goal.draftFastFollowup(sessionId, undefined, undefined, undefined, 'goal', closeout => closeout.commit()) as string | null);
+    expect(asked[0]).toContain('- Write the migration (in progress)');
+    expect(asked[0]!.endsWith(GOAL_MARKER_INSTRUCTION)).toBe(true);
+    expect(asked[1]).toBe(asked[0]);
+    expect(asked[2]).toBeNull();
+  });
   it('retains the exact objective in the Loop instruction and refuses a stopping finish answer', async () => {
     await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, loopBackend: 'chatgpt', loopPrompt: 'Continue the loop request.' } });
     const conversationId = 'finish-loop-objective';
@@ -592,6 +607,51 @@ describe('Goal decision backends', () => {
       expect((await settled(id!)).stage).toBe(stage);
     }
     expect(goal.goalViewFor('goal-template-missing')).toMatchObject({ error: 'goal_marker_missing', retryable: false });
+  });
+  it('asks an Offline Goal chat about open update_plan steps at most twice before accepting COMPLETE', async () => {
+    const id = 'goal-template-open-plan';
+    const sessionId = await recording(id, 'Finished\n[[COS_GOAL:COMPLETE]]');
+    const { updateSessionPlan } = await import('../src/main/session/store.js');
+    expect(await updateSessionPlan(sessionId, id, { plan: [{ step: 'Write the migration', status: 'pending' }] }, 1_500)).toBe(true);
+    const stages: string[] = [];
+    for (const turn of ['turn-1', 'turn-2', 'turn-3']) {
+      goal.startGoalDraft({ conversationId: id, sessionId, turnId: turn });
+      const view = await settled(id);
+      stages.push(view.stage);
+      if (view.stage === 'ready') {
+        expect(view.reply).toContain('- Write the migration (pending)');
+        expect(view.reply.endsWith(GOAL_MARKER_INSTRUCTION)).toBe(true);
+      }
+    }
+    expect(stages).toEqual(['ready', 'ready', 'no-reply']);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('names the offline templates, not the unused API model, in a template draft and its log (#2591)', async () => {
+    const apiModel = 'z-ai/glm-5.3-flash';
+    await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: true, backend: 'templates', loopBackend: 'api', model: apiModel } });
+    infos.length = 0;
+    const id = 'goal-template-model-label';
+    const sessionId = await recording(id, 'More remains\n[[COS_GOAL:CONTINUE]]');
+    const { updateSessionPlan } = await import('../src/main/session/store.js');
+    expect(await updateSessionPlan(sessionId, id, { plan: [{ step: 'Write the migration', status: 'pending' }] }, 1_500)).toBe(true);
+    goal.startGoalDraft({ conversationId: id, sessionId, turnId: 'turn-1' });
+    const view = await settled(id);
+    expect(view.stage).toBe('ready');
+    expect(view.model).toBe('Offline templates');
+    expect(goal.goalProgressFor('goal', view).model).toBe('Offline templates');
+    expect(infos.filter(line => line.includes(apiModel))).toEqual([]);
+    expect(infos.some(line => /drafted \d+ characters for goal-template-model-label with Offline templates/.test(line))).toBe(true);
+    // The templates never read the plan; the line must not claim a model was told about it.
+    expect(infos.filter(line => line.includes('is told the request is not complete'))).toEqual([]);
+  });
+  it('does not name the API model when an Offline Goal finish check accepts completion (#2591)', async () => {
+    const apiModel = 'z-ai/glm-5.3-flash';
+    await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: true, backend: 'templates', loopBackend: 'api', model: apiModel } });
+    infos.length = 0;
+    const sessionId = await recording('goal-template-finish-label', 'Finished\n[[COS_GOAL:COMPLETE]]');
+    expect(await goal.draftFastFollowup(sessionId, undefined, undefined, undefined, 'goal')).toBeNull();
+    expect(infos.filter(line => line.includes('says the goal is met'))).not.toEqual([]);
+    expect(infos.filter(line => line.includes(apiModel))).toEqual([]);
   });
   it('keeps all 200 template variants unique with identical marker contracts', () => {
     expect(GOAL_CONTINUATIONS).toHaveLength(200);

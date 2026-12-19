@@ -1143,7 +1143,12 @@ var CLF_DOM = (() => {
       // A label waits for the value of its own row; a second label, another row or any other block
       // shows it alone. A pair longer than a line keeps label and value on lines of their own.
       let term = null;
+      let altered = false;
       for (const [owner, text] of groups) {
+        // Inside a command, `a  b` and `a b` are different words. Collapsing them makes two requests
+        // read alike, so a line that collapsing changed (a run of spaces, a tab, a newline) says the
+        // card is not fully shown, and the app never answers it for the person.
+        if (/[^\S ]| {2}/.test(text.trim())) altered = true;
         const line = text.replace(/\s+/g, ' ').trim().slice(0, 300);
         if (!line) continue;
         const pairs = owner.tagName === 'DD' && term && term.row === owner.parentElement;
@@ -1154,8 +1159,21 @@ var CLF_DOM = (() => {
         term = null;
       }
       if (term) push(term.line);
-      return { node, lines, allow: approvalButton(node, 'allow') !== null };
+      return { node, lines, allow: approvalButton(node, 'allow') !== null, more: altered || approvalHidesDetail(node) };
     }, null);
+  }
+
+  /**
+   * Whether the card holds anything besides Deny, Allow once and the options menu beside it (a
+   * "Details" button, a disclosure): then part of the request is not in the text the app shows, and
+   * the app must not allow it for a whole chat (#2393). No label is read: the buttons are told
+   * apart by their key hints and `aria-haspopup`, so every language counts.
+   */
+  function approvalHidesDetail(card) {
+    const hinted = new Set(['Esc', '\u23CE']);
+    return [...card.querySelectorAll('button, summary, details, [role="button"]')].some(control =>
+      control.tagName !== 'BUTTON' || (control.getAttribute('aria-haspopup') !== 'menu' &&
+        ![...control.querySelectorAll('kbd')].some(kbd => hinted.has(kbd.textContent.trim()))));
   }
 
   /** Deny carries an Esc key hint and Allow once a Return hint (2026-10-14); no label is read. */
@@ -4103,14 +4121,27 @@ var CLF_DOM = (() => {
     return trigger?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
       trigger.getAttribute('data-clf-picker-route') === location.pathname;
   }
-  function nativeReasoningMatches(effort, nativeOwned) {
+  // With the shared allowance used up, ChatGPT forces the account onto its Instant fallback and shows it
+  // locked. The native reasoning control then keeps the saved preference (Medium) instead of the effective
+  // effort, so its value says nothing about this lane (#2571: model slug gpt-instant-fallback, effort none,
+  // native medium). Only this one slug on the Instant lane is excused from the value comparison, and only
+  // while the control is still route-owned. Elsewhere nothing changes: the comparison still runs for none/low/
+  // medium/high on a route-owned control, and still passes without one for legacy layouts and other efforts.
+  const INSTANT_FALLBACK_MODEL = /^gpt-instant-fallback$/;
+  function nativeReasoningMatches(choice, nativeOwned, onFallback) {
     // Fiber can retain High while the separate native control says Medium or
     // disappears. Preserve the old layout and non-standard effort mappings.
+    const effort = choice?.effort;
     const native = nativeOwned ? modelPickerTrigger() : null;
+    const owned = native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
+      native.getAttribute('data-clf-picker-route') === location.pathname;
+    if (owned && effort === 'none' && INSTANT_FALLBACK_MODEL.test(choice.id || '') &&
+        native.getAttribute('data-selected-reasoning-effort') !== 'none') {
+      if (typeof onFallback === 'function') onFallback();
+      return true;
+    }
     return !nativeOwned || !['none', 'low', 'medium', 'high'].includes(effort) ||
-      (native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
-        native.getAttribute('data-clf-picker-route') === location.pathname &&
-        native.getAttribute('data-selected-reasoning-effort') === effort);
+      (owned && native.getAttribute('data-selected-reasoning-effort') === effort);
   }
   async function inspectModelSettings(stillCurrent = () => true, failure = () => {}, cleanupCurrent = stillCurrent) {
     let interrupted = false, cleaning = false, ownershipLost = false, inspectedPanel = null;
@@ -4136,7 +4167,8 @@ var CLF_DOM = (() => {
     let nativeOwned = nativeReasoningOwned();
     const ui = modelPickerAccess(canTouch, () => { nativeOwned = nativeOwned || nativeReasoningOwned(); });
     const result = new Map();
-    let original = null, previous = null, restored = false, closed = false, skipped = 0;
+    let original = null, previous = null, restored = false, closed = false, skipped = 0, fallback = false;
+    const onFallback = () => { fallback = true; };
     document.addEventListener('pointerdown', interrupt, true);
     document.addEventListener('keydown', interrupt, true);
     try {
@@ -4144,7 +4176,7 @@ var CLF_DOM = (() => {
       inspectedPanel = document.querySelector(PICKER);
       if (!original) { failure('picker_unavailable'); return null; }
       previous = original.choices.find(c => c.bucket === original.currentBucket);
-      if (!nativeReasoningMatches(previous.effort, nativeOwned)) { failure('restore_failed'); return null; }
+      if (!nativeReasoningMatches(previous, nativeOwned, onFallback)) { failure('restore_failed'); return null; }
       // One observation per version, not one mutation per effort. Computed choices
       // include account/workspace denials which the raw global preset list does not prove.
       // A version that cannot be read (#2305: ChatGPT's older models sit in a submenu with no row in the
@@ -4189,7 +4221,7 @@ var CLF_DOM = (() => {
           // Escape itself can change the selection (#2085). Verify the closed
           // native state before allowing any catalog to replace the saved one.
           if (restored && closed) restored = Boolean(canTouch() && matchesOriginal(await readPickerState()) && canTouch() &&
-            nativeReasoningMatches(previous.effort, nativeOwned || nativeReasoningOwned()));
+            nativeReasoningMatches(previous, nativeOwned || nativeReasoningOwned(), onFallback));
         } catch { restored = false; }
         finally {
           document.removeEventListener('pointerdown', interrupt, true);
@@ -4202,6 +4234,8 @@ var CLF_DOM = (() => {
     if (!inspecting()) { failure('inspection_failed'); return null; }
     if (!restored || !closed || !result.size) return null;
     if (skipped) failure('versions_skipped');
+    // The catalog is the account's own: the Instant fallback only, named so the app logs why (#2571).
+    if (fallback) failure('instant_fallback');
     return [...result.values()];
   }
   /**
@@ -4250,6 +4284,8 @@ var CLF_DOM = (() => {
       if (trace.failedPhase === null) { trace.failedPhase = trace.phase; trace.failedVersion = trace.targetVersion; trace.failure = !stillCurrent() ? 'owner-lost' : code || 'unknown'; }
       return false;
     };
+    // The shown Instant fallback was accepted although the native control kept another value (#2571).
+    const onFallback = () => { trace.lockedFallback = true; };
     const confirmAfterClose = async (expected, version, nativeOwned) => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       const after = await readPickerState(); observe(after);
@@ -4257,7 +4293,7 @@ var CLF_DOM = (() => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       return after?.version === version && current?.available === true &&
         current.id === expected.id && current.familyId === expected.familyId &&
-        current.effort === expected.effort && nativeReasoningMatches(current.effort, nativeOwned || nativeReasoningOwned()) ||
+        current.effort === expected.effort && nativeReasoningMatches(current, nativeOwned || nativeReasoningOwned(), onFallback) ||
         selectionFailed('the model or reasoning effort changed after closing the picker', 'changed');
     };
     let result = false, discovered = null;
@@ -4274,7 +4310,7 @@ var CLF_DOM = (() => {
         nativeOwned = nativeOwned || nativeReasoningOwned();
         if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
         if (now?.available && (!model || now.id === model || now.familyId === model) &&
-            (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
+            (!effort || now.effort === effort) && nativeReasoningMatches(now, nativeOwned, onFallback)) {
           trace.resolved = pair(now); trace.selected = pair(now); return stillCurrent();
         }
       }
@@ -4290,7 +4326,7 @@ var CLF_DOM = (() => {
           const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
           nativeOwned = nativeOwned || nativeReasoningOwned();
           if (stillCurrent() && now?.available && (!model || now.id === model || now.familyId === model) &&
-              (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
+              (!effort || now.effort === effort) && nativeReasoningMatches(now, nativeOwned, onFallback)) {
             trace.resolved = pair(now); trace.selected = pair(now);
             phase('close'); const closed = trace.closed = await ui.close();
             if (!closed) return selectionFailed('the picker did not close', 'close-failed');
@@ -4493,7 +4529,7 @@ var CLF_DOM = (() => {
   const PROJECT_RECLICKS = 2;
 
   /**
-   * Enter a Project through its source chat's native link. Cold /project loads can error.
+   * Enter a Project through its source chat's native Project control. Cold /project loads can error.
    * The failure callback reports only which existing fail-closed boundary ended the attempt; it
    * does not change navigation, retry, ownership or Send behavior.
    */
@@ -4503,18 +4539,46 @@ var CLF_DOM = (() => {
       reportFailure('invalid-entry');
       return false;
     }
-    // The exact same-origin Project-home target is the native entry. ChatGPT has moved this
-    // control across several shells: its folder icon lost a test id in early October, then the
-    // link itself moved outside both <header> and [role="banner"]. Do not bind navigation to
-    // either wrapper. Instead reject quoted/transcript links and hidden kept pages, then require
-    // one visible provider link to this exact Project. Ambiguity still fails closed.
-    const projectLinks = () => [...document.querySelectorAll('a[href]')].filter(link =>
-      !link.closest(`${OWN_SURFACES}, ${TURN}`) && composerCssVisible(link) &&
-      new URL(link.href, location.href).origin === location.origin &&
-      projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
+    const available = node => !node.closest(`${OWN_SURFACES}, ${TURN}, [hidden], [aria-hidden="true"], [inert], [aria-disabled="true"]`) &&
+      composerCssVisible(node);
+    const unique = controls => ({ control: controls.length === 1 ? controls[0] : null, count: controls.length });
+    const projectControl = () => {
+      // Older shells have an exact same-origin Project-home link, not necessarily in a header.
+      // A duplicate link remains ambiguous even when a sidebar action is available.
+      const links = [...document.querySelectorAll('a[href]')].filter(link =>
+        available(link) && new URL(link.href, location.href).origin === location.origin &&
+        projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
+      if (links.length) return unique(links);
+
+      // 2026-12-09: the chat header is a menu, and the sidebar Project row owns a native
+      // new-chat action instead of a home link. Bind to the provider's exact Project id, not
+      // the localized label (different Projects can have the same name). In that row the
+      // new-chat button is the named, uniform action without a popup; the other action opens
+      // the Project menu. The new-chat action is hover-revealed, so opacity alone is not hidden.
+      const rowSelector = '[data-app-action-sidebar-project-row][data-sidebar-project-mode="chatgpt"][role="button"]';
+      const rows = [...document.querySelectorAll(rowSelector)].filter(row =>
+        available(row) && row.getAttribute('data-app-action-sidebar-project-id') === entry.id);
+      if (rows.length !== 1) return { control: null, count: rows.length };
+      const row = rows[0], label = row.getAttribute('data-app-action-sidebar-project-label')?.trim();
+      const buttons = [...row.querySelectorAll('button[type="button"][data-uniform][aria-label]:not([aria-haspopup]):not([aria-expanded]):not([aria-controls]):not([aria-pressed])')].filter(button => {
+        const name = button.getAttribute('aria-label')?.trim();
+        return button.closest(rowSelector) === row && available(button) && !button.disabled &&
+          label && name && name !== label && name.includes(label);
+      });
+      return unique(buttons);
+    };
+    const collapsedProjectsControl = () => {
+      // The heading attribute holds a fixed key, not the localized heading: a Chinese layout
+      // shows "项目" but still reports "Projects" here (checked in #2438).
+      const sections = [...document.querySelectorAll('[data-app-action-sidebar-section][data-app-action-sidebar-section-heading="Projects"][data-app-action-sidebar-section-collapsed="true"]')].filter(available);
+      if (sections.length !== 1) return null;
+      return unique([...sections[0].querySelectorAll('button[data-app-action-sidebar-section-toggle][aria-expanded="false"]')]
+        .filter(button => available(button) && !button.disabled)).control;
+    };
     return new Promise(resolve => {
       let clicked = false, done = false, lastObservation = 'source-not-ready', residueClears = 0, sourceResidueClears = 0;
-      // Where the source chat was when the link was clicked, and how many times its own route
+      let sidebarOpened = false, projectsOpened = false;
+      // Where the source chat was when the control was clicked, and how many times its own route
       // rewrite has since taken that click away.
       let clickedPath = '', reclicks = 0;
       const interrupt = event => { if (event.isTrusted) finish(false, 'user-interrupted'); };
@@ -4557,21 +4621,21 @@ var CLF_DOM = (() => {
           // between the two is taken by the router and then dropped by its own second rewrite: the
           // tab stays on the source chat and the entry timed out (measured 2026-10-10, 8 of 14
           // Compact & resume attempts in a Project). The source route changing under the click is
-          // that drop, so the same single link is clicked again.
+          // that drop, so the same exact Project's control is clicked again.
           if (location.pathname !== clickedPath && reclicks < PROJECT_RECLICKS) {
-            const links = projectLinks();
-            if (links.length === 1) {
+            const { control } = projectControl();
+            if (control) {
               reclicks++;
               clickedPath = location.pathname;
               lastObservation = 'source-route-rewritten';
-              links[0].click();
+              control.click();
               return check();
             }
           }
           lastObservation = 'source-route';
           return;
         }
-        // The native Project chrome can arrive before the source chat finishes loading. Its link
+        // The native Project chrome can arrive before the source chat finishes loading. Its control
         // alone is not readiness: an early click can be swallowed during hydration.
         // Preserve the source draft/generation and spend our one click only once its
         // actual editor is mounted and ready.
@@ -4583,15 +4647,22 @@ var CLF_DOM = (() => {
           lastObservation = `source-not-ready:draft=${draftEvidence()}:clears=${sourceResidueClears}:chips=${mentionChipCount()}${draftSize()}`;
           return;
         }
-        const links = projectLinks();
-        if (links.length !== 1) {
-          lastObservation = 'candidate-count-' + links.length;
+        const { control, count } = projectControl();
+        if (!control) {
+          lastObservation = 'candidate-count-' + count;
+          // The new shell has no header link when the sidebar is collapsed. Reveal its native
+          // navigation once per attempt, within the existing source-readiness budget.
+          if (count === 0) {
+            if (!sidebarOpened && revealSidebar()) { sidebarOpened = true; return check(); }
+            const toggle = !projectsOpened && collapsedProjectsControl();
+            if (toggle) { projectsOpened = true; toggle.click(); return check(); }
+          }
           return;
         }
         clicked = true;
         clickedPath = location.pathname;
         lastObservation = 'source-route';
-        // Loading the source and following its link are separate page transitions.
+        // Loading the source and entering its Project are separate page transitions.
         // Reuse the same deadline timer; source loading must not consume the budget
         // for observing the replacement editor after the one permitted click.
         clearTimeout(timer);
@@ -4599,7 +4670,7 @@ var CLF_DOM = (() => {
           () => finish(false, 'transition-timeout:last=' + lastObservation),
           PROJECT_TRANSITION_MS
         );
-        links[0].click();
+        control.click();
         check();
       };
       const observer = new MutationObserver(check);

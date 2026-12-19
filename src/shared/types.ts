@@ -223,6 +223,11 @@ export interface UiPrefs {
    */
   rotateTurnMinutes?: number;
   /**
+   * #2303: minutes of quiet after which the browser page of a chat may be closed (0 = off, the
+   * default; the app clamps a small value to 5). The chat and its history stay; the next message reopens it.
+   */
+  idlePageCloseMinutes?: number;
+  /**
    * Opt-in: where ChatGPT offers no Send for a fresh-turn continue at a tool result (it shows only
    * Stop there), stop the turn right after a result instead and send the continue as an ordinary
    * message once the stop shows. Missing means off.
@@ -232,6 +237,8 @@ export interface UiPrefs {
   rotateStopFallbackAdopted?: boolean;
   /** Usage › Other apps: read Codex's and Claude Code's local logs (numbers only). Missing means on. */
   localAppUsage?: boolean;
+  /** Composer: a read-only chip with the ChatGPT usage windows the page already reported. Missing means off. */
+  composerUsageChip?: boolean;
   /** Codex's "Follow-up behavior": a message typed during a turn joins it (`steer`, the default) or waits for its end (`queue`). */
   followUp?: 'steer' | 'queue';
   /** Codex's "Enter key behavior": Enter sends (missing or true), or only Cmd/Ctrl+Enter sends (false). */

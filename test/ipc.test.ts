@@ -1873,6 +1873,27 @@ describe('settings writes from more than one UI', () => {
     expect(getConfig().multiAgent.recoverAgentTabs).toBe(false);
   });
 
+  it('saves the idle page closer time, and keeps a newer one across an unrelated stale renderer save (#2303)', async () => {
+    const base = defaultConfig();
+    await saveConfig(base);
+    const chosen = await save({ ...base, ui: { ...base.ui, idlePageCloseMinutes: 60 } }, base);
+    expect(chosen.ok, chosen.error).toBe(true);
+    expect(getConfig().ui.idlePageCloseMinutes).toBe(60);
+
+    const stale = await save({ ...base, ui: { ...base.ui, minimizeToTray: !base.ui.minimizeToTray } }, base);
+    expect(stale.ok, stale.error).toBe(true);
+    expect(getConfig().ui.idlePageCloseMinutes).toBe(60);
+
+    const { getLog } = await import('../src/main/logger.js');
+    const before = getLog().filter(entry => entry.message.includes('idle page closer time')).length;
+    const bad = await save({ ...base, ui: { ...base.ui, idlePageCloseMinutes: 5000 } }, base);
+    expect(bad.ok).toBe(false);
+    expect(getConfig().ui.idlePageCloseMinutes).toBe(60);
+    const refusals = getLog().filter(entry => entry.message.includes('idle page closer time'));
+    expect(refusals.length - before).toBe(1);
+    expect(refusals.at(-1)!.message).toMatch(/refused.*0 to 1440.*unchanged/);
+  });
+
   it('round-trips showTrayIcon through settings save and invokes syncTrayVisibility on change', async () => {
     let synced = 0;
     registerIpc(() => currentWindow as any, () => { quitToInstallCalls += 1; }, () => { synced += 1; });
@@ -3352,6 +3373,24 @@ it.runIf(process.platform !== 'win32')('writes through a symlink chosen in the s
   expect((await fs.readdir(folder)).sort()).toEqual(['dangling.ts', 'link.ts', 'real.ts']);
   const { getLog } = await import('../src/main/logger.js');
   expect(getLog().at(-1)).toMatchObject({ level: 'warn', message: 'code save: refused, the chosen file could not be resolved (ENOENT)' });
+});
+
+it('answers the composer chip with the held ChatGPT rows and logs each change of what it may show once', async () => {
+  const { getLog } = await import('../src/main/logger.js');
+  const { observeUsage } = await import('../src/main/session/usage.js');
+  const chipLines = (from: number) => getLog().slice(from).filter(entry => entry.message.startsWith('usage chip:')).map(entry => entry.message);
+  const start = getLog().length;
+  const read = async () => (await handlers.get('usage:limits')!(null, undefined) as { ok: true; data: unknown[] }).data;
+  observeUsage([], Date.now());
+  expect(await read()).toEqual([]);
+  await read();
+  observeUsage([{ model: 'Codex', scope: 'codex', remaining: null, remainingPercent: 60, resetAt: Date.now() + 3_600_000, windowSeconds: 18000 }], Date.now());
+  expect(await read()).toEqual([expect.objectContaining({ model: 'Codex', remainingPercent: 60 })]);
+  await read();
+  expect(chipLines(start)).toEqual([
+    "usage chip: hidden, ChatGPT's page has not reported a percentage window",
+    "usage chip: showing 1 window(s) from ChatGPT's reading"
+  ]);
 });
 
 it('refuses a usage export without a positive, finite divisor, and logs why', async () => {

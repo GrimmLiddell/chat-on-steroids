@@ -3282,11 +3282,16 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   const activity = policy.conversationActivityAt || {};
   // Order by model work. Recent user access separately vetoes ordinary idle closure;
   // reading an old chat must not make its model work look active or change reuse policy.
+  // Chats the person chose to have closed after a longer quiet time (#2303) keep a page they
+  // read within that time, not only within the app-owned five minutes.
+  const userIdle = new Set((Array.isArray(policy.userIdleConversations) ? policy.userIdleConversations : []).map(cleanConversationId).filter(Boolean));
+  const userIdleAfterMs = Number.isFinite(policy.userIdleCloseAfterMs) && policy.userIdleCloseAfterMs > 0 ? policy.userIdleCloseAfterMs : 0;
   const reading = tab => {
     if (tab.active) return true;
     const age = Date.now() - tab.lastAccessed;
-    return Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 && age >= 0 &&
-      Number.isFinite(policy.idleCloseAfterMs) && policy.idleCloseAfterMs > 0 && age < policy.idleCloseAfterMs;
+    const veto = Math.max(Number.isFinite(policy.idleCloseAfterMs) ? policy.idleCloseAfterMs : 0,
+      userIdle.has(conversationForTab(tab)) ? userIdleAfterMs : 0);
+    return Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 && age >= 0 && veto > 0 && age < veto;
   };
   const candidates = ordered.filter(owned).sort((a, b) =>
     Number(keeper.get(conversationForTab(b)) !== b.id) - Number(keeper.get(conversationForTab(a)) !== a.id) ||
@@ -4653,7 +4658,7 @@ function approvalQuery(message) {
   const card = message.approvalCard;
   if (card && typeof card === 'object' && typeof card.id === 'string' && Array.isArray(card.lines)) {
     const lines = card.lines.filter(line => typeof line === 'string').slice(0, 8).map(line => line.slice(0, 300));
-    query += `&approvalCard=${encodeURIComponent(JSON.stringify({ id: card.id.slice(0, 64), lines, allow: card.allow === true }))}`;
+    query += `&approvalCard=${encodeURIComponent(JSON.stringify({ id: card.id.slice(0, 64), lines, allow: card.allow === true, ...(typeof card.more === 'boolean' ? { more: card.more } : {}) }))}`;
   }
   const result = message.approvalResult;
   if (result && typeof result === 'object' && typeof result.token === 'string' && typeof result.outcome === 'string')
@@ -4727,7 +4732,7 @@ const HANDLERS = {
         target.url !== (latest.url || latest.pendingUrl) ||
         (target.documentId !== undefined && target.documentId !== source.documentId) ||
         (target.navigationEpoch !== undefined && target.navigationEpoch !== source.navigationEpoch)) return { ok: false };
-    const body = JSON.stringify({ nonce: message.nonce, models: message.models, error: message.error });
+    const body = JSON.stringify({ nonce: message.nonce, models: message.models, error: message.error, ...(message.instantFallback === true ? { instantFallback: true } : {}) });
     if (body.length > 12000) return { ok: false };
     const result = await call('/models', { method: 'POST', body });
     return result;

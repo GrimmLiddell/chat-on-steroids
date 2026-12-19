@@ -75,6 +75,7 @@ import {
   WRITE_CAPABILITIES
 } from '../shared/types.js';
 import type { SwarmState } from '../shared/session.js';
+import { factRow } from './fact-row.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
 import { chatApply, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat } from './chat.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
@@ -713,6 +714,7 @@ function buildGroups(): void {
     box.type = 'checkbox';
     box.className = 'group-box';
     ui(box, 'title', () => t("Turn everything in \"{0}\" on or off", [t(group.title)]));
+    ui(box, 'aria-label', () => t("Turn everything in \"{0}\" on or off", [t(group.title)]));
     box.addEventListener('change', () => {
       for (const cap of group.caps) {
         const input = capInput(cap);
@@ -747,6 +749,7 @@ function buildGroups(): void {
   enabled.type = 'checkbox';
   enabled.id = 'homeMaEnabled';
   ui(enabled, 'title', () => t("Expose or hide the sub-agent tools in ChatGPT"));
+  ui(enabled, 'aria-label', () => t("Expose or hide the sub-agent tools in ChatGPT"));
   // The only multi-agent exposure control there is. Chat settings used to carry a second
   // checkbox for the same flag, which this one had to mirror by hand.
   enabled.addEventListener('change', () => void save());
@@ -952,6 +955,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       planBackend: $<HTMLSelectElement>('planBackend').value as 'chatgpt' | 'api',
       finishLeadMinutes: Number($<HTMLSelectElement>('finishLeadMinutes').value),
       rotateTurnMinutes: Number($<HTMLSelectElement>('rotateTurnMinutes').value),
+      idlePageCloseMinutes: Number($<HTMLSelectElement>('idlePageCloseMinutes').value) || 0,
       rotateStopFallback: $<HTMLInputElement>('rotateStopFallback').checked,
       backgroundChats: $<HTMLInputElement>('backgroundChats').checked,
       backgroundPlacement: $<HTMLSelectElement>('backgroundPlacement').value === 'group' ? 'group' : 'window',
@@ -967,6 +971,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       turnNotifications: $<HTMLInputElement>('turnNotifications').checked,
       sounds: $<HTMLInputElement>('soundCues').checked,
       localAppUsage: $<HTMLInputElement>('localAppUsage').checked,
+      composerUsageChip: $<HTMLInputElement>('composerUsageChip').checked,
       keepAwake: $<HTMLSelectElement>('keepAwake').value !== 'off',
       keepScreenAwake: $<HTMLSelectElement>('keepAwake').value === 'screen',
       minimizeToTray: $<HTMLInputElement>('minimizeToTray').checked,
@@ -1085,6 +1090,11 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config'], 
     if (state && !requestedSettings) {
       $<HTMLInputElement>('showTrayIcon').checked = state.config.ui.showTrayIcon !== false;
     }
+    // And the usage chip: a keyboard user's ticked box stays focused through the refresh, and left on it would show a
+    // chip that is off and be sent again by the next unrelated save.
+    if (state && (!requestedSettings || requestedSettings.ui.composerUsageChip === patch.ui.composerUsageChip)) {
+      $<HTMLInputElement>('composerUsageChip').checked = state.config.ui.composerUsageChip === true;
+    }
     // And message times: a switch left on after a failed save would show what the setting hides.
     if (state && (!requestedSettings || requestedSettings.ui.showMessageTimes === patch.ui.showMessageTimes)) {
       $<HTMLInputElement>('showMessageTimes').checked = state.config.ui.showMessageTimes === true;
@@ -1097,6 +1107,10 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config'], 
     }
     if (state && browserMcpEdit === browserMcpQueuedEditSequence) {
       $<HTMLInputElement>('browserMcpTools').checked = state.config.mcp?.browserToolsEnabled !== false;
+    }
+    // And the idle page closer: a select left on Off after a failed save would show Off while pages still close.
+    if (state && (!requestedSettings || requestedSettings.ui.idlePageCloseMinutes === patch.ui.idlePageCloseMinutes)) {
+      $<HTMLSelectElement>('idlePageCloseMinutes').value = String(state.config.ui.idlePageCloseMinutes ?? 0);
     }
     // And the secrets shield: an unticked switch left by a refused save must not turn it off later.
     if (state && (!requestedSettings || requestedSettings.ui.secretsShield === patch.ui.secretsShield)) {
@@ -1972,6 +1986,18 @@ function apply(next: AppState): void {
     rotate.add(option);
   }
   applyValue(rotate, rotateMinutes, previousState ? String(previousState.config.ui.rotateTurnMinutes ?? 30) : undefined);
+  // Same rule as above: a configured value the list does not offer keeps its own option, so a save of any other setting never turns the closer Off.
+  const idleClose = $<HTMLSelectElement>('idlePageCloseMinutes');
+  const idleCloseMinutes = String(config.ui.idlePageCloseMinutes ?? 0);
+  if (![...idleClose.options].some(option => option.value === idleCloseMinutes)) {
+    idleClose.querySelector('option[data-configured]')?.remove();
+    const option = document.createElement('option');
+    option.value = idleCloseMinutes; option.textContent = t("{0} min", [idleCloseMinutes]); option.dataset.configured = '';
+    idleClose.add(option);
+  }
+  // While a save is pending, the person's newest choice owns the select: an older save coming back must not repaint over it.
+  if (requestedSettings) idleClose.value = String(requestedSettings.ui.idlePageCloseMinutes ?? 0);
+  else applyValue(idleClose, idleCloseMinutes, previousState ? String(previousState.config.ui.idlePageCloseMinutes ?? 0) : undefined);
   applyChecked($<HTMLInputElement>('rotateStopFallback'), config.ui.rotateStopFallback !== false, previousState?.config.ui.rotateStopFallback);
   $<HTMLInputElement>('rotateStopFallback').disabled = (config.ui.rotateTurnMinutes ?? 30) === 0;
   applyChecked($<HTMLInputElement>('backgroundChats'), config.ui.backgroundChats === true, previousState?.config.ui.backgroundChats);
@@ -1993,6 +2019,10 @@ function apply(next: AppState): void {
   applyChecked($<HTMLInputElement>('startAtLogin'), config.ui.startAtLogin === true, previousState?.config.ui.startAtLogin);
   applyChecked($<HTMLInputElement>('turnNotifications'), config.ui.turnNotifications !== false, previousState ? previousState.config.ui.turnNotifications !== false : undefined);
   applyChecked($<HTMLInputElement>('soundCues'), config.ui.sounds === true, previousState?.config.ui.sounds);
+  // While a save is queued the box shows the newest choice, not the older save's answer: a box turned on and
+  // off again before the first reply must not flip back on when that reply lands.
+  if (requestedSettings) $<HTMLInputElement>('composerUsageChip').checked = requestedSettings.ui.composerUsageChip === true;
+  else applyChecked($<HTMLInputElement>('composerUsageChip'), config.ui.composerUsageChip === true, previousState ? previousState.config.ui.composerUsageChip === true : undefined);
   applyChecked($<HTMLInputElement>('localAppUsage'), config.ui.localAppUsage !== false, previousState ? previousState.config.ui.localAppUsage !== false : undefined);
   // The saved switch, not the click, decides what the main process reads.
   if (previousState && (previousState.config.ui.localAppUsage !== false) !== (config.ui.localAppUsage !== false)) void refreshOtherApps(true);
@@ -2443,14 +2473,7 @@ function facts(next: AppState): HTMLElement[] {
     () => t(config.roots.length === 1 ? '{0} total · {1} folder' : '{0} total · {1} folders', [toolsOn(next), config.roots.length])
   ]);
 
-  return rows.map(([label, value, bad]) => {
-    const row = el('div', 'fact');
-    const code = el('code', bad ? 'is-bad' : '', value);
-    // The row is cut to fit, so the full value has to stay reachable somehow.
-    ui(code, 'title', value);
-    row.append(el('span', '', () => t(label)), code);
-    return row;
-  });
+  return rows.map(([label, value, bad]) => factRow(label, value, bad));
 }
 
 /**
