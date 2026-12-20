@@ -113,7 +113,12 @@ export async function spawnAgentWorkers(
     // so they work on the prime folder without allocating separate Git worktrees.
     if (staged.newlyStaged && input.workers.every((worker) => worker.reviewer === true)) {
       isolationNotes.push('The reviewer works in the Goal chat\'s own folder, so it sees the step\'s uncommitted changes.');
-    } else if (staged.newlyStaged && isolatableWorkerIds.length === 0 && staged.newlyStagedWorkerIds.length > 0) {
+    } else if (
+      staged.newlyStaged &&
+      getConfig().multiAgent.autoWorktrees === true &&
+      isolatableWorkerIds.length === 0 &&
+      staged.newlyStagedWorkerIds.length > 0
+    ) {
       isolationNotes.push(
         'Read-only explorer/reviewer preset workers stay on the prime folder without isolated Git worktrees.'
       );

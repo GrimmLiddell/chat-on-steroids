@@ -230,6 +230,7 @@ import { ownCoreHint,
   persistCriticalSwarmNow,
   stageWorkerConversationFinish,
   workerConversationGone,
+  WORKER_ROLE_GUIDANCE,
   workerRevivalDeliveredSince,
   type WorkerRevival
 } from './agents.js';
@@ -4508,12 +4509,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const worker = agentInfoForOwnedConversation(id);
         if (worker?.role === 'worker') {
           const prime = primeForOwnedConversation(id);
-          const originPreset = worker.taskFromMessage === true ? undefined : normalizeStoredWorkerPreset(worker.workerPreset).preset;
+          const originPreset = normalizeStoredWorkerPreset(worker.workerPreset).preset;
           await noteChatOrigin(id, {
             kind: 'worker',
             fromSessionId: prime ? (await findSessionByConversation(prime, { requireUnique: true }))?.id ?? null : null,
             agentId: worker.id,
             task: worker.task,
+            ...(worker.taskFromMessage === true ? { taskFromMessage: true } : {}),
             ...(originPreset ? { workerPreset: originPreset } : {})
           });
         }
@@ -4930,13 +4932,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           receipt.destinationSend.conversationId === id && receipt.destinationSend.messageId === resumeUserMessage.messageId) {
         bootstrapMessageId = resumeUserMessage.messageId;
       }
-    } else if (summary?.conversationId === id && summary.origin?.kind === 'worker' && summary.origin.agentId && openingUserMessage?.messageId) {
+    } else if (summary?.conversationId === id && summary.origin?.kind === 'worker' && summary.origin.agentId &&
+        summary.origin.taskFromMessage !== true && openingUserMessage?.messageId) {
       const original = openingUserMessage.message.text.trimStart();
       const authored = userPromptText(original) ?? original;
       // Decode page presentation before extracting its possibly escaped prompt frame.
       const asTyped = unescapeMarkdown(original);
       const authoredAsTyped = userPromptText(asTyped) ?? asTyped;
+      const originPreset = normalizeStoredWorkerPreset(summary.origin.workerPreset).preset;
       const expected = bootstrapText({ type: 'worker', agent: summary.origin.agentId, task: summary.origin.task,
+        ...(originPreset ? { workerPreset: originPreset } : {}),
         model: null, reasoningEffort: null, runId: '' }, '');
       if (!openingUserMessage.message.truncated &&
           (authored === expected || authoredAsTyped === expected)) bootstrapMessageId = openingUserMessage.messageId;
@@ -13443,6 +13448,17 @@ function bootstrapText(spec: CommandSpec, summary: string): string {
     // one agent here that gets a task with no conversation in front of it and no chance to
     // ask a clarifying question, so the one thing worth spending a token on is asking it to
     // think before it starts.
+    const preset = normalizeStoredWorkerPreset(spec.workerPreset).preset;
+    if (preset) {
+      const article = preset === 'explorer' ? 'an' : 'a';
+      return (
+        `${spec.task}\n\n` +
+        `(Chat On Steroids: you are ${spec.agent}, ${article} ${preset} worker (${WORKER_ROLE_GUIDANCE[preset]}). ` +
+        `Report to prime through the agents tool${ownCoreHint()} — action=finish once at the end. ` +
+        'Workers cannot reach each other. Later prime messages may refine your task within these preset limits. ' +
+        'ultrathink)'
+      );
+    }
     return (
       `${spec.task}\n\n` +
       `(Chat On Steroids: you are ${spec.agent}, a worker. Report to prime through the agents tool${ownCoreHint()} — ` +
@@ -14205,8 +14221,9 @@ export async function unattributedIncidentsSettledForTests(): Promise<void> {
 }
 
 /** The first message a fresh worker chat receives, for tests of its protocol wording. */
-export function workerBriefForTests(agent: string, task: string): string {
-  return bootstrapText({ type: 'worker', agent, task, model: null, reasoningEffort: null, runId: 'run-test' } as CommandSpec, '');
+export function workerBriefForTests(agent: string, task: string, workerPreset?: WorkerRolePreset): string {
+  const { preset } = normalizeStoredWorkerPreset(workerPreset);
+  return bootstrapText({ type: 'worker', agent, task, ...(preset ? { workerPreset: preset } : {}), model: null, reasoningEffort: null, runId: 'run-test' } as CommandSpec, '');
 }
 
 export function resetBridgeForTests(): void {

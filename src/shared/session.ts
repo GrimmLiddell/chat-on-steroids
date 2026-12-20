@@ -5,7 +5,7 @@
  * No runtime logic here beyond a couple of pure helpers the UI and the recorder must
  * agree on exactly.
  */
-import { workerOwnTask } from './worker-brief.js';
+import { workerAssignmentTask } from './worker-brief.js';
 import { textBefore } from './text-cut.js';
 
 /** Where an event came from. The extension is untrusted UI observation; mcp is ours. */
@@ -667,8 +667,9 @@ export interface SessionOrigin {
   fromSessionId: string | null;
   /** Agent id for a worker chat ("worker-1"). Null for a resume. */
   agentId: string | null;
-  /** The worker's task, verbatim from `agents action=spawn`. Empty for a resume. */
+  /** Worker brief or, for a late origin, an inbox preview. Empty for a resume. */
   task: string;
+  taskFromMessage?: boolean;
   /** Optional worker role preset when created with a preset (`general`, `explorer`, ...). */
   workerPreset?: WorkerRolePreset;
   /**
@@ -684,9 +685,7 @@ export interface WorkerAssignmentSummary {
   agentId: string;
   label: string;
   task: string;
-  /** Reused assignment: verbatim inbox text, not a generated spawn brief. */
   taskFromMessage?: boolean;
-  workerPreset?: WorkerRolePreset;
   recordedAt: number;
 }
 
@@ -713,7 +712,7 @@ export function originTitle(origin: SessionOrigin, source: string | null): strin
   if (origin.kind === 'worker') {
     const who = origin.agentId ?? 'worker';
     // Its own task: the run's shared context opens every worker's brief alike.
-    const task = clip(workerOwnTask(origin.task, origin.workerPreset ?? 'general'), 60);
+    const task = clip(workerAssignmentTask(origin), 60);
     return task ? `${who} · ${task}` : who;
   }
   // A resumed chat is itself resumable, and often is. Stacking the prefix each time
@@ -1033,7 +1032,7 @@ export interface AgentInfo {
   label: string;
   /** Spawn brief, or a bounded inbox preview for the current reused assignment. */
   task: string;
-  /** True for inbox previews, which have no generated headings to strip. */
+  /** True only for an authored inbox preview, never a generated brief. */
   taskFromMessage?: boolean;
   /** The job's name from the spawn brief, kept when a wake replaces `task`; display only. */
   jobTitle?: string;

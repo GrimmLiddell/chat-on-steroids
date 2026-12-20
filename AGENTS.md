@@ -4790,16 +4790,15 @@ Spawn validates both per-family and optional global capacity, objective/context,
 then durably reserves the worker before handing out browser work. Model checks precede every
 batch mutation; unknown ids fail with observed choices. With no retained catalog, native
 selection still must confirm the exact request. Shared context carries common project/instructions;
-each worker gets its bounded assignment (with non-`general` presets carrying a compact role
-instruction prefix and kernel enforcement in `reviewerRefusal`: `explorer` and `reviewer` are
+each worker gets its bounded authored assignment (kept clean in `task` and `origin.task`; non-`general` presets carry `workerPreset` metadata and have their role guidance rendered in `bootstrapText` and `planRevivalText`, with `origin.workerPreset` preserving bootstrap-message recognition and kernel enforcement in `reviewerRefusal`: `explorer` and `reviewer` are
 read-only and refuse commands. `test-runner` allows commands but refuses direct edit tools (including shell-intercepted patches) and sub-worker spawning. Commands can write artifacts; a worktree is not a process sandbox. The built-in Goal step reviewer is separate).
 Core treats `view_image` as inspection for these presets without changing the copied Codex ToolSpec. `find` remains conditional on connector settings.
 Only slot-holding specialized workers require otherwise unattributed writes to wait for page evidence;
 known worker chats retain their preset after finish. The owning provider prime can use Core `agents` without this extra wait.
-Presets restrict calls, not discovery. Specialized workers cannot use `exec` (Code Mode), `update_plan` or
-`ask_user_to_run`. Status reports their preset in text and `structuredContent.agents[].worker_preset`;
-`role` remains `prime` or `worker`. The built-in Goal reviewer is not a preset.
-`AgentInfo.taskFromMessage` and `WorkerAssignmentSummary.taskFromMessage` are optional presentation flags: true for a wake message, absent for a spawn brief or legacy snapshot. Never strip role instructions from authored wake text. Ordinary saved briefs use the shared format bound; cache only confirmed archive projections.
+Presets restrict calls, not discovery. Specialized workers cannot use `exec` (Code Mode), `update_plan`,
+`ask_user_to_run`, or `agents action=message` (they report with `action=finish`). Status reports their preset in text and `structuredContent.agents[].worker_preset`;
+`role` remains `prime` or `worker`. The built-in Goal reviewer is not a preset. `archiveWorkerAssignments` caches only confirmed archive projections.
+`taskFromMessage` distinguishes a verbatim wake preview from a generated brief, including in archives and late session origins.
 On restore, missing presets retain legacy general access. An unknown worker preset in the broker
 snapshot is logged and downgraded to read-only explorer; display metadata never grants authority.
 Invitations, active workers,

@@ -604,7 +604,7 @@ it('falls back to origin task when archived workerAssignment.task is whitespace-
         kind: 'worker',
         fromSessionId: 'prime',
         agentId: 'worker-1',
-        task: '[Role: reviewer — Inspect code, diffs, and tests critically for bugs or regressions; do not modify files or spawn workers.]\n\nAudit auth',
+        task: workerBrief('Shared rules', 'Audit auth'),
         workerPreset: 'reviewer'
       },
       workerAssignment: {
@@ -626,14 +626,12 @@ it('falls back to origin task when archived workerAssignment.task is whitespace-
         conversationId: 'chat-padded',
         agentId: 'worker-2',
         label: 'Follow-up',
-        task: '  Keep leading and trailing spaces  ',
-        taskFromMessage: true,
-        workerPreset: 'reviewer',
+        task: '  [Role: reviewer — quoted] Keep spaces  ',
         recordedAt: 3
       }
     }
   ] as SessionSummary[]);
   toggle.click();
   const tasks = [...host.querySelectorAll('.agent-card-task')].map((el) => el.textContent);
-  expect(tasks).toEqual(['Audit auth', '  Keep leading and trailing spaces  ']);
+  expect(tasks).toEqual(['Audit auth', '  [Role: reviewer — quoted] Keep spaces  ']);
 });

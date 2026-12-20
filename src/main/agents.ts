@@ -14,8 +14,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState, WorkerRolePreset } from '../shared/session.js';
-import { REASONING_EFFORTS, isReasoningEffort, isWorkerRolePreset, normalizeStoredWorkerPreset } from '../shared/session.js';
+import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, StoredWorkerRolePreset, SwarmState, WorkerRolePreset } from '../shared/session.js';
+import { REASONING_EFFORTS, isReasoningEffort, normalizeStoredWorkerPreset } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
@@ -1050,12 +1050,13 @@ export function reconcileAgentRequestOwners(): Promise<void> {
             // Each origin write follows an await; a key that became ambiguous meanwhile writes nothing more.
             if (!ownerProofHolds(owner, proof)) break;
             if (agent.info.role !== 'worker' || !agent.info.conversationId) continue;
-            const originPreset = agent.info.taskFromMessage === true ? undefined : normalizeStoredWorkerPreset(agent.info.workerPreset).preset;
+            const originPreset = normalizeStoredWorkerPreset(agent.info.workerPreset).preset;
             await noteChatOrigin(agent.info.conversationId, {
               kind: 'worker',
               fromSessionId: parentSession.id,
               agentId: agent.info.id,
               task: agent.info.task,
+              ...(agent.info.taskFromMessage === true ? { taskFromMessage: true } : {}),
               ...(originPreset ? { workerPreset: originPreset } : {})
             });
           }
@@ -1550,10 +1551,17 @@ export function identify(caller: Caller): AgentInfo {
 
 // -------------------------------------------------------------------- state
 
-const WORKER_ROLE_DEFAULT_LABEL: Record<Exclude<WorkerRolePreset, 'general'>, string> = {
+const WORKER_ROLE_DEFAULT_LABEL: Record<StoredWorkerRolePreset, string> = {
   explorer: 'Explorer',
   reviewer: 'Reviewer',
   'test-runner': 'Tests'
+};
+
+/** Single source of runtime guidance for specialized worker presets across bootstrap and revival. */
+export const WORKER_ROLE_GUIDANCE: Record<StoredWorkerRolePreset, string> = {
+  explorer: 'read-only preset: inspect files and images with read-only tools; commands, file edits, and worker spawning are disabled',
+  reviewer: 'read-only preset: inspect files and tests critically for bugs or regressions with read-only tools; commands, file edits, and worker spawning are disabled',
+  'test-runner': 'run targeted checks with command tools and report pass/fail diagnostics; direct file-edit tools and worker spawning are disabled, though commands can still write test or build artifacts'
 };
 
 function makeWorker(
@@ -1571,7 +1579,7 @@ function makeWorker(
       ...(workerPreset && workerPreset !== 'general' ? { workerPreset } : {}),
       label,
       task,
-      jobTitle: (workerOwnTask(task, workerPreset ?? 'general').split(/[\r\n]/, 1)[0]?.trim() ?? '').slice(0, 160) || undefined,
+      jobTitle: (workerOwnTask(task).split(/[\r\n]/, 1)[0]?.trim() ?? '').slice(0, 160) || undefined,
       model,
       reasoningEffort,
       state: 'invited',
@@ -2333,7 +2341,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     // the browser types, the repeated-spawn match, the status table, the snapshot — then
     // sees the same single string a worker actually receives, with no second field to keep
     // in step and no way for the two halves to be delivered apart.
-    return { label, task: workerBrief(context, task, workerPreset), model, reasoningEffort, workerPreset, reviewer: worker.reviewer === true };
+    return { label, task: workerBrief(context, task), model, reasoningEffort, workerPreset, reviewer: worker.reviewer === true };
   });
 
   const conversationId = input.caller.conversationId ?? null;
@@ -3952,11 +3960,15 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
     chars += message.text.length;
   }
   const body = waiting.map((message) => message.text).join('\n\n');
+  const preset = agent.info.reviewer === true ? undefined : normalizeStoredWorkerPreset(agent.info.workerPreset).preset;
+  const agentsTool = ownCoreHint() ? `the agents tool${ownCoreHint()}: ` : 'agents ';
   const text =
     (body || 'The prime agent has more work for you; check your inbox on the next tool result.') +
     `\n\n(Chat On Steroids: you are still ${agent.info.id} in the same run, and this is the prime agent talking to ` +
     'you again in the chat you already know. Pick up from what you did here before rather than starting over. ' +
-    `Report with ${ownCoreHint() ? `the agents tool${ownCoreHint()}: ` : 'agents '}action=message to="prime" as you go and action=finish when this piece is done.)`;
+    (preset
+      ? `This chat keeps the ${preset} preset (${WORKER_ROLE_GUIDANCE[preset]}). Report with ${agentsTool}action=finish when this piece is done.)`
+      : `Report with ${agentsTool}action=message to="prime" as you go and action=finish when this piece is done.)`);
   return { text, messageIds: waiting.map((message) => message.id) };
 }
 
@@ -5564,11 +5576,9 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
     const info = agent?.info;
     if (info?.role !== 'worker' || typeof info.conversationId !== 'string' || typeof info.id !== 'string' ||
         typeof info.label !== 'string' || typeof info.task !== 'string') continue;
-    const { preset: workerPreset, invalid } = normalizeStoredWorkerPreset(info.workerPreset);
     const taskFromMessage = info.taskFromMessage === true;
-    const key = JSON.stringify([info.id, info.label, info.task, workerPreset ?? 'general', taskFromMessage]);
+    const key = JSON.stringify([info.id, info.label, info.task, taskFromMessage]);
     if (archivedAssignments.get(info.conversationId) === key) continue;
-    if (invalid) logWarn(`multi-agent: stripped invalid workerPreset while archiving presentation for ${info.id}`);
     try {
       const saved = await recordWorkerAssignment({
         conversationId: info.conversationId,
@@ -5576,7 +5586,6 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
         label: info.label,
         task: info.task,
         ...(taskFromMessage ? { taskFromMessage: true } : {}),
-        ...(workerPreset ? { workerPreset } : {}),
         recordedAt: snapshot.savedAt
       });
       if (saved) archivedAssignments.set(info.conversationId, key);
@@ -5962,10 +5971,11 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
     if (rawAllocation !== undefined && !allocation) repaired = true;
     // Missing presets predate role support. A present but unreadable worker
     // preset must not turn a restricted worker into a general one on restart.
-    let workerPreset = entry.info.workerPreset;
-    if (workerPreset === 'general' || entry.info.role !== 'worker') {
-      workerPreset = undefined;
-    } else if (workerPreset !== undefined && !isWorkerRolePreset(workerPreset)) {
+    const rawPreset = entry.info.role === 'worker'
+      ? normalizeStoredWorkerPreset(entry.info.workerPreset)
+      : { preset: undefined, invalid: false };
+    let workerPreset = rawPreset.preset;
+    if (rawPreset.invalid) {
       repaired = true;
       workerPreset = 'explorer';
       logWarn(`multi-agent: invalid workerPreset for ${entry.info.id}; restored as read-only explorer`);
@@ -5973,12 +5983,12 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
     const agent: Agent = {
       info: {
         ...entry.info,
+        taskFromMessage: entry.info.taskFromMessage === true || undefined,
         workerAllocationRunId: allocation,
         managedWorktree: entry.info.managedWorktree === true,
         managedWorktreeCleaned: entry.info.managedWorktree === true && cleanupAcknowledged(entry.info),
         jobTitle: typeof entry.info.jobTitle === 'string' && entry.info.jobTitle ? entry.info.jobTitle.slice(0, 160) : undefined,
         workerPreset,
-        taskFromMessage: entry.info.taskFromMessage === true || undefined,
         model: isModelSlug(entry.info.model) ? entry.info.model : null,
         reasoningEffort: isReasoningEffort(entry.info.reasoningEffort) ? entry.info.reasoningEffort : null,
         sleptAt: typeof entry.info.sleptAt === 'number' ? entry.info.sleptAt : null,

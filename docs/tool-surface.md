@@ -142,7 +142,7 @@ Available while multi-agent mode is enabled. It has exactly four actions:
   ChatGPT browser Power tier and is listed here because a worker is a real browser chat.
   Each worker can specify `role`: `general`, `explorer`, `reviewer`, or `test-runner`. Explorer and reviewer can inspect the project but cannot run commands, edit files, or start workers. Test-runner may run commands and poll processes, but cannot use direct file-edit tools or start workers. Test commands can still write files: worktrees separate checkouts, not process permissions. The existing Goal step reviewer is unchanged.
   All four presets can inspect approved images with `read` or `view_image` when Read is enabled. Presets do not change tool discovery or advertised declarations: when the connector advertises commands instead of `find`, `explorer` and `reviewer` use `read` (including globs) and have no dedicated content search.
-  The three specialized presets cannot use `exec` (Code Mode), `update_plan`, or `ask_user_to_run` even when advertised. Test-runner can use `exec_command`, but not a direct patch intercepted there.
+  The three specialized presets cannot use `exec` (Code Mode), `update_plan`, `ask_user_to_run`, or `agents action=message` even when advertised; they report with `agents action=finish`. Test-runner can use `exec_command`, but not a direct patch intercepted there.
   On restart a missing preset keeps legacy general access, but a damaged worker preset in the broker snapshot restores as read-only `explorer`.
 - `message` sends one message or an all-or-nothing batch. Messaging a sleeping worker is what
   wakes it, in the chat it already has.

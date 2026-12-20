@@ -23213,9 +23213,8 @@ describe('turn_messages retraction over bridge', () => {
 });
 
 describe('worker preset metadata over bridge', () => {
-  it('recovers a damaged persisted reviewer command preset and preserves an existing manual title on wake', async () => {
+  it('renders role-consistent bootstrap and revival text, recognizes bootstrapMessageId, and recovers a damaged reviewer command preset', async () => {
     await pair();
-    const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
     const logger = await import('../src/main/logger.js');
     const warn = vi.spyOn(logger, 'logWarn');
     try {
@@ -23228,6 +23227,7 @@ describe('worker preset metadata over bridge', () => {
       });
       const reviewer = res.created[0]!;
       const general = res.created[1]!;
+      expect(reviewer.task).toBe('Audit auth');
 
       await writeDurableNow('bridge-commands', {
         version: 4,
@@ -23267,22 +23267,51 @@ describe('worker preset metadata over bridge', () => {
       await restoreCommands();
 
       const reviewerChat = '12121212-1111-4222-8333-444444444444';
-      await request('POST', '/commands/redeem', { body: { id: 'cmd-e2e-corrupt-reviewer', client: 'tab-reviewer' } });
+      const redeemed = await redeem('cmd-e2e-corrupt-reviewer', 'tab-reviewer');
+      expect(redeemed.text).toContain('Audit auth');
+      expect(redeemed.text).toContain('a reviewer worker');
+      expect(redeemed.text).toContain('action=finish once at the end');
+      expect(redeemed.text).not.toContain('action=message to="prime"');
+      expect(redeemed.text).not.toContain('read-only audit becoming an edit task');
       const ack = await request('POST', '/commands/ack', {
         body: { id: 'cmd-e2e-corrupt-reviewer', client: 'tab-reviewer', status: 'sent', conversationId: reviewerChat, agent: reviewer.id }
       });
       expect(ack.status).toBe(200);
+      await request('POST', '/events', {
+        body: {
+          conversationId: reviewerChat,
+          events: [{ kind: 'user_message', time: Date.now(), messageId: 'rev-opening', text: redeemed.text }]
+        }
+      });
       await recordFinalForTest(reviewerChat, 'turn-reviewer-1');
 
       const session = await findSessionByConversation(reviewerChat);
       expect(session?.origin?.workerPreset).toBe('reviewer');
       expect(session?.title).toBe(`${reviewer.id} · Audit auth`);
+      expect((await request('GET', `/activity?conversationId=${reviewerChat}&since=999999`)).body.bootstrapMessageId).toBe('rev-opening');
 
-      // Existing origin and manual title must survive a subsequent wake observation.
+      // Escaped markdown in ChatGPT's composer still matches the preset bootstrap.
+      const escapedChat = '12121212-1111-4222-8333-555555555555';
+      await noteChatOrigin(escapedChat, { kind: 'worker', fromSessionId: null, agentId: reviewer.id, task: reviewer.task, workerPreset: 'reviewer' });
+      await request('POST', '/events', {
+        body: {
+          conversationId: escapedChat,
+          events: [{ kind: 'user_message', time: Date.now(), messageId: 'rev-escaped', text: redeemed.text.replace(/([_:#*[\]`])/g, '\\$1') }]
+        }
+      });
+      expect((await request('GET', `/activity?conversationId=${escapedChat}&since=999999`)).body.bootstrapMessageId).toBe('rev-escaped');
+
+      // Existing origin and manual title survive a wake, and the revival text matches preset rules.
       await sessionStoreModule.renameSession(session!.id, 'My reviewer chat');
       finishAgent({ conversationId: reviewerChat }, 'done');
-      const quotedWake = `${WORKER_ROLE_BRIEF_PREFIX.reviewer}\n\nExplain this quote`;
+      const quotedWake = '[Role: reviewer — quoted]\n\nExplain this quote';
       wake([{ to: reviewer.id, text: quotedWake }]);
+      const revival = await waitForRevival();
+      const revivedCmd = await redeem(revival.id, 'tab-reviewer-wake');
+      expect(revivedCmd.text).toContain(quotedWake);
+      expect(revivedCmd.text).toContain('keeps the reviewer preset');
+      expect(revivedCmd.text).toContain('action=finish when this piece is done');
+      expect(revivedCmd.text).not.toContain('action=message to="prime"');
       await recordFinalForTest(reviewerChat, 'turn-reviewer-2');
       const afterWake = await getSession(session!.id);
       expect(afterWake?.title).toBe('My reviewer chat');
@@ -23296,10 +23325,8 @@ describe('worker preset metadata over bridge', () => {
     }
   });
 
-  it('keeps a quoted role header when the first session arrives after wake', async () => {
+  it('keeps a quoted role header and accurate workerPreset when the first session arrives after wake', async () => {
     await pair();
-    const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
-    // Late origin reconstitution after a wake (no prior session/origin exists yet): must not strip quoted header.
     const lateChat = '34343434-1111-4222-8333-444444444444';
     const lateRun = spawn({
       workers: [{ task: 'Initial review', role: 'reviewer' }],
@@ -23308,11 +23335,12 @@ describe('worker preset metadata over bridge', () => {
     const lateWorker = lateRun.created[0]!;
     expect(bindConversation(lateWorker.id, lateChat, lateRun.runId)).toBe(true);
     finishAgent({ conversationId: lateChat }, 'done');
-    const lateQuote = `${WORKER_ROLE_BRIEF_PREFIX.reviewer}\n\nKeep quoted header`;
+    const lateQuote = 'Shared context for every worker in this run:\n[Role: reviewer — quoted]\n\nYour task:\nKeep\n\nKeep quoted header';
     stageMessages({ conversationId: PRIME_CHAT }, [{ to: lateWorker.id, text: lateQuote }]).commit();
     await recordFinalForTest(lateChat, 'turn-late-wake-1');
     const lateSession = await findSessionByConversation(lateChat);
-    expect(lateSession?.origin?.workerPreset).toBeUndefined();
-    expect(lateSession?.title).toContain('[Role: reviewer');
+    expect(lateSession?.origin?.workerPreset).toBe('reviewer');
+    expect(lateSession?.origin?.taskFromMessage).toBe(true);
+    expect(lateSession?.title).toContain('Shared context for every worker');
   });
 });

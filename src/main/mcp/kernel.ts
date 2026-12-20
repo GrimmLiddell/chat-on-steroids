@@ -1803,7 +1803,7 @@ function trustedProviderPrime(name: string, caller: CallContext['caller'] | unde
 }
 
 // The copied Codex ToolSpec has no annotations. Core still enforces Read and the approved path.
-function isPresetInspection(name: string, surface?: SurfaceId): boolean {
+function isPresetInspection(name: string, surface: SurfaceId): boolean {
   return surface === 'core' && name === 'view_image';
 }
 

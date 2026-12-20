@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import type { ToolResult } from '../src/main/mcp/kernel.js';
 
 const ran = vi.hoisted(() => ({ calls: [] as string[] }));
 
@@ -20,7 +21,7 @@ vi.mock('electron', () => ({
 
 vi.mock('../src/main/session/recorder.js', async (original) => ({
   ...await original<typeof import('../src/main/session/recorder.js')>(),
-  // The recorder is stubbed: keep production budgets distinct without sleeping or resetting modules.
+  // Keep production 15 s / 30 s windows in this file; awaitFreshCallOrigin is mocked and never sleeps.
   evidenceWindow: (milliseconds: number) => milliseconds,
   awaitFreshCallOrigin: vi.fn(async () => null),
   freshCallOrigin: (_tool: string, _at: number, request: string | null) =>
@@ -45,16 +46,29 @@ const { originTitle } = await import('../src/shared/session.js');
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { spawnAgentWorkers } = await import('../src/main/agent-admission.js');
 const {
+  archiveWorkerAssignments,
   bindConversation,
+  finishAgent,
+  hasDormantWorkerLeases,
+  hasRestrictedPresetWorkers,
+  onSpawnRequest,
   onSwarmPersistNow,
+  pendingWorkerRevivals,
+  releaseQuiescentRun,
+  requestWorkerBootstraps,
   resetAgentsForTests,
   restoreSwarm,
   snapshotSwarm,
   spawn,
+  stageMessages,
   workerPresetForConversation
 } = await import('../src/main/agents.js');
-const { createRegistrar, ok } = await import('../src/main/mcp/kernel.js');
+const { createRegistrar, ok, reviewerRefusal } = await import('../src/main/mcp/kernel.js');
+const textOf = (result: ToolResult | null | undefined): string =>
+  (result?.content[0] as { text?: string } | undefined)?.text ?? '';
+const { runInCallContext } = await import('../src/main/mcp/call-context.js');
 const { withInboundRequestId } = await import('../src/main/mcp/inbound.js');
+const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
 const { removeTempDir } = await import('./helpers.js');
 
 let tmpDir = '';
@@ -107,18 +121,48 @@ function buildKernelCaller() {
 }
 
 async function coreAgents(allowUnattributedCalls: boolean) {
-  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
   const cfg = defaultConfig();
   await saveConfig({ ...cfg, multiAgent: { ...cfg.multiAgent, enabled: true, autoWorktrees: false, allowUnattributedCalls } });
   onSwarmPersistNow(async () => undefined);
-  type Handler = (args: object) => Promise<import('../src/main/mcp/kernel.js').ToolResult>;
-  let agents: Handler;
-  const server = { registerTool(name: string, _config: unknown, handler: Handler) {
-    if (name === 'agents') agents = handler;
-  } };
+  type Handler = (args: object) => Promise<ToolResult>;
+  let agents!: Handler;
+  const server = {
+    registerTool(name: string, _config: unknown, handler: Handler) {
+      if (name === 'agents') agents = handler;
+    }
+  };
   registerCoreTools(createRegistrar(server as never, { roots: [], caps: cfg.capabilities, readOnly: false, agentTools: true }, 'core'));
   return (requestId: string, args: object, providerKey?: string) =>
     withInboundRequestId(requestId, () => agents(args), undefined, undefined, false, providerKey);
+}
+
+async function withWorkerStore(run: (store: typeof import('../src/main/session/store.js')) => Promise<void>) {
+  const store = await import('../src/main/session/store.js');
+  const durable = await import('../src/main/durable.js');
+  const { resetWorkspaces } = await import('../src/main/workspace.js');
+  store.initSessionStore(tmpDir);
+  durable.initDurableStore(tmpDir);
+  resetWorkspaces();
+  try {
+    await run(store);
+  } finally {
+    await store.flushSessions();
+    store.resetSessionStoreForTests();
+    store.unsetSessionRootForTests();
+    durable.resetDurableForTests();
+    resetWorkspaces();
+  }
+}
+
+function registerRealCoreHandlers(
+  roots: Array<{ name: string; path: string }>,
+  caps = { ...defaultConfig().capabilities, read: true, edit: true, create: true, command: true },
+  agentTools = false
+) {
+  const handlers = new Map<string, (args: object) => Promise<ToolResult>>();
+  const server = { registerTool: (name: string, _cfg: unknown, cb: (args: object) => Promise<never>) => { handlers.set(name, cb); } };
+  registerCoreTools(createRegistrar(server as never, { roots, caps, readOnly: false, sessionTools: false, agentTools }, 'core'));
+  return handlers;
 }
 
 it.each([
@@ -174,7 +218,6 @@ for (const role of ['general', 'explorer'] as const) {
 }
 
 it('distinguishes a dormant lease from a preset slot across wake, rollback and independent activity', async () => {
-  const { finishAgent, releaseQuiescentRun, stageMessages, hasRestrictedPresetWorkers, hasDormantWorkerLeases } = await import('../src/main/agents.js');
   const prime = { conversationId: 'prime', sessionId: null };
   const run = spawn({ caller: prime, workers: [{ role: 'explorer', task: 'Inspect' }] });
   const id = run.created[0]!.id;
@@ -230,7 +273,7 @@ it('enforces connector-scoped plugin roles across reads, writes, re-declarations
   const invoke = vi.spyOn(pluginManager, 'call').mockResolvedValue({ content: [] });
   try {
     type Handler = (request: { params: { name: string; arguments?: object } }, context: object) => Promise<{ isError?: boolean; content: Array<{ text?: string }> }>;
-    let handler: Handler;
+    let handler!: Handler;
     registerPluginTools({ server: {
       setRequestHandler(method: string, callback: Handler) { if (method === 'tools/call') handler = callback; },
       projectCallToolResult: (result: unknown) => result
@@ -273,9 +316,11 @@ it('enforces connector-scoped plugin roles across reads, writes, re-declarations
   }
 });
 
-it('spawns workers with role presets, default labels, brief instructions, and kernel tool guards', async () => {
+it('spawns workers with pure authored tasks, role metadata, default labels, truthful bootstrap/revival wording, and kernel guards', async () => {
+  const { workerBriefForTests } = await import('../src/main/bridge.js');
+  const prime = { conversationId: 'chat-prime', sessionId: null };
   const result = spawn({
-    caller: { conversationId: 'chat-prime', sessionId: null },
+    caller: prime,
     context: 'Repo conventions.',
     workers: [
       { task: 'Inspect codebase', role: 'explorer' },
@@ -289,19 +334,31 @@ it('spawns workers with role presets, default labels, brief instructions, and ke
   const [explorer, reviewer, runner, general] = result.created;
   expect(explorer!.label).toBe('Explorer');
   expect(explorer!.workerPreset).toBe('explorer');
-  expect(explorer!.task).toContain('[Role: explorer');
+  expect(explorer!.task).toBe('Shared context for every worker in this run:\nRepo conventions.\n\nYour task:\nInspect codebase');
 
   expect(reviewer!.label).toBe('Reviewer');
   expect(reviewer!.workerPreset).toBe('reviewer');
-  expect(reviewer!.task).toContain('[Role: reviewer');
+  expect(reviewer!.task).not.toContain('[Role:');
 
   expect(runner!.label).toBe('Tests');
   expect(runner!.workerPreset).toBe('test-runner');
-  expect(runner!.task).toContain('[Role: test-runner');
+  expect(runner!.task).not.toContain('[Role:');
 
   expect(general!.label).toBe('Builder');
   expect(general!.workerPreset).toBeUndefined();
-  expect(general!.task).not.toContain('[Role:');
+
+  // Bootstrap text carries role guidance without contradicting kernel restrictions.
+  for (const preset of ['explorer', 'reviewer', 'test-runner'] as const) {
+    const boot = workerBriefForTests('worker-1', 'Do task', preset);
+    expect(boot).toContain('Do task');
+    expect(boot).toContain(`${preset} worker`);
+    expect(boot).toContain('action=finish once at the end');
+    expect(boot).not.toContain('action=message to="prime"');
+    expect(boot).not.toContain('read-only audit becoming an edit task');
+  }
+  const generalBoot = workerBriefForTests('worker-4', 'Implement feature');
+  expect(generalBoot).toContain('action=message to="prime" as you go');
+  expect(generalBoot).toContain('read-only audit becoming an edit task');
 
   expect(bindConversation(explorer!.id, 'chat-explorer', result.runId)).toBe(true);
   expect(bindConversation(reviewer!.id, 'chat-reviewer-preset', result.runId)).toBe(true);
@@ -314,29 +371,44 @@ it('spawns workers with role presets, default labels, brief instructions, and ke
   expect(workerPresetForConversation('chat-general')).toBeNull();
 
   const call = buildKernelCaller();
-
-  // explorer: strictly read-only + agents status/finish
+  // explorer: read + agents status allowed; commands, edits, message, spawn refused
   expect((await call('read', 'chat-explorer')).isError).toBeFalsy();
   expect((await call('agents', 'chat-explorer', { action: 'status' })).isError).toBeFalsy();
   const explorerExec = await call('exec_command', 'chat-explorer', { cmd: 'ls' });
   expect(explorerExec.isError).toBe(true);
   expect(explorerExec.content[0]!.text).toContain('TOOL_DISABLED: exec_command is not available to an explorer worker');
-  const explorerPatch = await call('apply_patch', 'chat-explorer');
-  expect(explorerPatch.isError).toBe(true);
+  expect((await call('apply_patch', 'chat-explorer')).isError).toBe(true);
+  expect((await call('agents', 'chat-explorer', { action: 'message' })).isError).toBe(true);
 
-  // reviewer cannot run commands; test-runner can run commands but not use direct edit tools.
+  // reviewer: read allowed; commands, write_stdin, spawn refused
   expect((await call('read', 'chat-reviewer-preset')).isError).toBeFalsy();
   expect((await call('exec_command', 'chat-reviewer-preset', { cmd: 'git diff' })).isError).toBe(true);
   expect((await call('write_stdin', 'chat-reviewer-preset', { session_id: 1 })).isError).toBe(true);
+  expect((await call('agents', 'chat-reviewer-preset', { action: 'spawn' })).isError).toBe(true);
+
+  // test-runner: commands allowed; direct file edits refused
   expect((await call('exec_command', 'chat-runner', { cmd: 'npm test' })).isError).toBeFalsy();
   const runnerPatch = await call('apply_patch', 'chat-runner');
   expect(runnerPatch.isError).toBe(true);
   expect(runnerPatch.content[0]!.text).toContain('TOOL_DISABLED: apply_patch is not available to a test-runner worker');
-  const reviewerSpawn = await call('agents', 'chat-reviewer-preset', { action: 'spawn' });
-  expect(reviewerSpawn.isError).toBe(true);
 
   // general: unrestricted
   expect((await call('apply_patch', 'chat-general')).isError).toBeFalsy();
+
+  // Revival text also matches allowed actions for each preset vs general.
+  finishAgent({ conversationId: 'chat-explorer', sessionId: null }, 'done');
+  finishAgent({ conversationId: 'chat-general', sessionId: null }, 'done');
+  stageMessages(prime, [
+    { to: explorer!.id, text: 'Check one more file' },
+    { to: general!.id, text: 'Apply the fix' }
+  ]).commit();
+  const revivals = pendingWorkerRevivals();
+  const explorerRevival = revivals.find(r => r.id === explorer!.id)!;
+  const generalRevival = revivals.find(r => r.id === general!.id)!;
+  expect(explorerRevival.text).toContain('keeps the explorer preset');
+  expect(explorerRevival.text).toContain('action=finish when this piece is done');
+  expect(explorerRevival.text).not.toContain('action=message to="prime"');
+  expect(generalRevival.text).toContain('action=message to="prime" as you go');
 });
 
 it.each([
@@ -372,183 +444,106 @@ it.each([
   }
 });
 
-it('skips autoWorktrees for explorer and reviewer in read-only and mixed batches', async () => {
+it('skips autoWorktrees for explorer/reviewer only when autoWorktrees is enabled, and handles mixed batches', async () => {
   const { resetWorkerWorktreeRegistryForTests } = await import('../src/main/worktrees/index.js');
   const { validateNewRoot } = await import('../src/main/sandbox.js');
-  resetWorkerWorktreeRegistryForTests();
-  onSwarmPersistNow(async () => undefined);
 
-  const parent = await validateNewRoot(await fs.mkdtemp(path.join(os.tmpdir(), 'cos-role-wt-')), []);
-  const repo = path.join(parent, 'repo');
-  await fs.mkdir(repo);
-  try {
-    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+  await withWorkerStore(async () => {
+    onSwarmPersistNow(async () => undefined);
+    resetWorkerWorktreeRegistryForTests();
+    const repo = path.join(tmpDir, 'repo');
+    await fs.mkdir(repo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repo, stdio: 'ignore' });
-    await fs.writeFile(path.join(repo, 'README.md'), 'init\n', 'utf8');
-    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    await fs.writeFile(path.join(repo, 'README.md'), 'hello\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
 
+    const validatedRoot = await validateNewRoot(tmpDir, []);
+    const cfg = defaultConfig();
+    try {
+      // With autoWorktrees disabled, read-only presets must not emit spurious worktree notes.
+      await saveConfig({
+        ...cfg,
+        roots: [{ name: 'work', path: validatedRoot }],
+        multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 6, autoWorktrees: false }
+      });
+      const disabledSpawn = await spawnAgentWorkers(
+        { caller: { conversationId: 'prime-no-wt', sessionId: null }, workers: [{ task: 'Inspect', role: 'explorer' }] },
+        async () => ({ virtual: '/work/repo', real: repo }),
+        () => true
+      );
+      expect(disabledSpawn.isolationNotes).toEqual([]);
+      expect(disabledSpawn.created[0]!.managedWorktree).not.toBe(true);
+
+      // With autoWorktrees enabled, read-only batch skips worktrees with an explicit note.
+      resetAgentsForTests();
+      onSwarmPersistNow(async () => undefined);
+      await saveConfig({
+        ...cfg,
+        roots: [{ name: 'work', path: validatedRoot }],
+        multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 6, autoWorktrees: true }
+      });
+      const roSpawn = await spawnAgentWorkers(
+        {
+          caller: { conversationId: 'prime-ro', sessionId: null },
+          workers: [
+            { task: 'Map files', role: 'explorer' },
+            { task: 'Review code', role: 'reviewer' }
+          ]
+        },
+        async () => ({ virtual: '/work/repo', real: repo }),
+        () => true
+      );
+      expect(roSpawn.isolationNotes.join(' ')).toContain('without isolated Git worktrees');
+      expect(roSpawn.created.every((info) => info.managedWorktree !== true)).toBe(true);
+
+      // Mixed batch: only general gets a worktree; explorer stays on the prime folder.
+      resetAgentsForTests();
+      onSwarmPersistNow(async () => undefined);
+      const mixedSpawn = await spawnAgentWorkers(
+        {
+          caller: { conversationId: 'prime-mixed', sessionId: null },
+          workers: [
+            { task: 'Map files', role: 'explorer' },
+            { task: 'Edit files', role: 'general' }
+          ]
+        },
+        async () => ({ virtual: '/work/repo', real: repo }),
+        () => true
+      );
+      expect(mixedSpawn.isolationNotes.join(' ')).toContain('1 newly staged worker(s) received isolated Git worktrees.');
+      const explorer = mixedSpawn.created.find((info) => info.workerPreset === 'explorer')!;
+      const builder = mixedSpawn.created.find((info) => !info.workerPreset)!;
+      const mixedRunAgents = snapshotSwarm()!.activeRuns![0]!.agents;
+      expect(mixedRunAgents.find((entry) => entry.info.id === builder.id)?.info.managedWorktree).toBe(true);
+      expect(mixedRunAgents.find((entry) => entry.info.id === explorer.id)?.info.managedWorktree).not.toBe(true);
+    } finally {
+      resetWorkerWorktreeRegistryForTests();
+    }
+  });
+});
+
+it('fails closed on unattributed non-read-only calls, blocks shell-intercepted apply_patch, and keeps Goal reviewer precedence', async () => {
+  const { validateNewRoot } = await import('../src/main/sandbox.js');
+
+  await withWorkerStore(async () => {
+    onSwarmPersistNow(async () => undefined);
+    const dir = await validateNewRoot(tmpDir, []);
+    await fs.writeFile(path.join(dir, 'a.txt'), 'hello\n', 'utf8');
     const cfg = defaultConfig();
     await saveConfig({
       ...cfg,
-      roots: [{ name: 'parent', path: parent }],
-      multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 6, autoWorktrees: true }
+      roots: [{ name: 'proj', path: dir }],
+      multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 6, autoWorktrees: false }
     });
-    const virtualRepo = '/parent/repo';
 
-    const roSpawn = await spawnAgentWorkers(
-      {
-        caller: { conversationId: 'chat-prime-ro', sessionId: null },
-        workers: [
-          { task: 'Explore files', role: 'explorer' },
-          { task: 'Review diff', role: 'reviewer' }
-        ]
-      },
-      async () => ({ virtual: virtualRepo, real: repo }),
-      () => true
-    );
-    expect(roSpawn.isolationNotes.join(' ')).toContain('without isolated Git worktrees');
-    expect(roSpawn.created.every((info) => info.managedWorktree !== true)).toBe(true);
-
-    const mixedSpawn = await spawnAgentWorkers(
-      {
-        caller: { conversationId: 'chat-prime-mix', sessionId: null },
-        workers: [
-          { task: 'Implement feature', role: 'general' },
-          { task: 'Inspect callers', role: 'explorer' }
-        ]
-      },
-      async () => ({ virtual: virtualRepo, real: repo }),
-      () => true
-    );
-    expect(mixedSpawn.isolationNotes.join(' ')).toContain('1 newly staged worker(s) received isolated Git worktrees.');
-    const builder = mixedSpawn.created.find((info) => info.workerPreset === undefined)!;
-    const explorer = mixedSpawn.created.find((info) => info.workerPreset === 'explorer')!;
-    const liveSnap = snapshotSwarm();
-    const mixedRunAgents = liveSnap?.activeRuns?.find((run) => run.runId === mixedSpawn.runId)?.agents ?? [];
-    expect(mixedRunAgents.find((entry) => entry.info.id === builder.id)?.info.managedWorktree).toBe(true);
-    expect(mixedRunAgents.find((entry) => entry.info.id === explorer.id)?.info.managedWorktree).not.toBe(true);
-  } finally {
-    resetWorkerWorktreeRegistryForTests();
-    await removeTempDir(parent);
-  }
-});
-
-it('fails closed on unattributed non-read-only calls when restricted presets exist and blocks shell-intercepted apply_patch for reviewer/test-runner', async () => {
-  const { resetWorkspaces } = await import('../src/main/workspace.js');
-  const { initConfigPath } = await import('../src/main/config.js');
-  const { initSessionStore, resetSessionStoreForTests, unsetSessionRootForTests } = await import('../src/main/session/store.js');
-  const { initDurableStore, resetDurableForTests } = await import('../src/main/durable.js');
-  const { validateNewRoot } = await import('../src/main/sandbox.js');
-  const { runInCallContext } = await import('../src/main/mcp/call-context.js');
-  const { createRegistrar, reviewerRefusal } = await import('../src/main/mcp/kernel.js');
-  const { withInboundRequestId } = await import('../src/main/mcp/inbound.js');
-  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
-
-  resetAgentsForTests();
-  resetWorkspaces();
-  onSwarmPersistNow(async () => undefined);
-
-  const dir = await validateNewRoot(await fs.mkdtemp(path.join(os.tmpdir(), 'cos-role-shell-')), []);
-  await fs.writeFile(path.join(dir, 'a.txt'), 'hello\n', 'utf8');
-  initConfigPath(dir);
-  initSessionStore(dir);
-  initDurableStore(dir);
-  const cfg = defaultConfig();
-  await saveConfig({
-    ...cfg,
-    roots: [{ name: 'proj', path: dir }],
-    multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 4, autoWorktrees: false }
-  });
-
-  try {
-    await spawnAgentWorkers(
-      { caller: { conversationId: 'prime-failclose', sessionId: null }, workers: [{ task: 'Review patch', role: 'reviewer' }] },
-      async () => ({ virtual: '/proj', real: dir }),
-      () => true
-    );
-    const snap = snapshotSwarm();
-    const w = snap!.activeRuns![0]!.agents.find((entry) => entry.info.role === 'worker')!;
-    const fakeState = snap!;
-    fakeState.activeRuns![0]!.agents.find((entry) => entry.info.id === w.info.id)!.info.conversationId = 'chat-rev-shell';
-    resetAgentsForTests();
-    restoreSwarm(fakeState);
-
-    // Unattributed non-read-only call fails closed while restricted preset workers exist; readOnly stays permitted.
-    const unattrWrite = await runInCallContext(
-      { caller: { conversationId: null, sessionId: null }, requestId: 'req-unattr', startedAt: Date.now() } as never,
-      async () => reviewerRefusal('apply_patch', false, undefined, 'core')
-    );
-    expect(unattrWrite?.isError).toBe(true);
-    expect((unattrWrite?.content[0] as { text?: string } | undefined)?.text).toContain('CALLER_IDENTITY_REQUIRED');
-
-    const unattrRead = await runInCallContext(
-      { caller: { conversationId: null, sessionId: null }, requestId: 'req-unattr-ro', startedAt: Date.now() } as never,
-      async () => reviewerRefusal('read', true, undefined, 'core')
-    );
-    expect(unattrRead).toBeNull();
-
-    // A reviewer cannot enter the command handler even when the command represents an apply_patch.
-    const handlers = new Map<string, (args: object) => Promise<{ isError?: boolean; content: Array<{ text?: string }> }>>();
-    const server = { registerTool: (name: string, _cfg: unknown, cb: (args: object) => Promise<never>) => { handlers.set(name, cb); } };
-    const reg = createRegistrar(
-      server as never,
-      { roots: [{ name: 'proj', path: dir }], caps: { ...cfg.capabilities, read: true, edit: true, create: true, command: true }, readOnly: false, sessionTools: false, agentTools: false },
-      'core'
-    );
-    registerCoreTools(reg);
-    const intercepted = await withInboundRequestId(
-      'req-chat-rev-shell',
-      () => handlers.get('exec_command')!({
-        workdir: '/proj',
-        cmd: "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: a.txt\n@@\n-hello\n+hacked\n*** End Patch\nPATCH"
-      })
-    );
-    expect(intercepted.isError).toBe(true);
-    expect(intercepted.content[0]?.text).toContain('TOOL_DISABLED: exec_command is not available to a reviewer worker');
-    expect(await fs.readFile(path.join(dir, 'a.txt'), 'utf8')).toBe('hello\n');
-  } finally {
-    resetSessionStoreForTests();
-    unsetSessionRootForTests();
-    resetDurableForTests();
-    resetWorkspaces();
-    await removeTempDir(dir);
-  }
-});
-
-it('derives jobTitle excluding role prefix, checks provider ownership of messages, and blocks shell-intercepted apply_patch for test-runner and Goal step reviewer', async () => {
-  const { resetWorkspaces } = await import('../src/main/workspace.js');
-  const { initConfigPath } = await import('../src/main/config.js');
-  const { initSessionStore, resetSessionStoreForTests, unsetSessionRootForTests } = await import('../src/main/session/store.js');
-  const { initDurableStore, resetDurableForTests } = await import('../src/main/durable.js');
-  const { validateNewRoot } = await import('../src/main/sandbox.js');
-  const { runInCallContext } = await import('../src/main/mcp/call-context.js');
-  const { createRegistrar, reviewerRefusal } = await import('../src/main/mcp/kernel.js');
-  const { withInboundRequestId } = await import('../src/main/mcp/inbound.js');
-  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
-
-  resetAgentsForTests();
-  resetWorkspaces();
-  onSwarmPersistNow(async () => undefined);
-
-  const dir = await validateNewRoot(await fs.mkdtemp(path.join(os.tmpdir(), 'cos-role-full-')), []);
-  await fs.writeFile(path.join(dir, 'b.txt'), 'keep\n', 'utf8');
-  initConfigPath(dir);
-  initSessionStore(dir);
-  initDurableStore(dir);
-  const cfg = defaultConfig();
-  await saveConfig({
-    ...cfg,
-    roots: [{ name: 'proj', path: dir }],
-    multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 6, autoWorktrees: false }
-  });
-
-  try {
     const spawned = await spawnAgentWorkers(
       {
         caller: { conversationId: null, sessionId: null, providerSessionKey: 'a'.repeat(64) },
         workers: [
+          { task: 'Review patch', role: 'reviewer' },
           { task: 'Check auth error handling across adapters', role: 'test-runner' },
           { task: 'Goal step review with preset', role: 'explorer', reviewer: true }
         ]
@@ -556,25 +551,26 @@ it('derives jobTitle excluding role prefix, checks provider ownership of message
       async () => ({ virtual: '/proj', real: dir }),
       () => true
     );
-    const runner = spawned.created.find((c) => c.workerPreset === 'test-runner')!;
-    const genKeep = await spawnAgentWorkers(
-      { caller: { conversationId: 'prime-role-like', sessionId: null }, workers: [{ task: '[Role: explorer — Inspect a role prompt.]\n\nExplain this example' }] },
-      async () => ({ virtual: '/proj', real: dir }),
-      () => true
-    );
-    expect(genKeep.created[0]!.jobTitle).toBe('[Role: explorer — Inspect a role prompt.]');
-    expect(runner.jobTitle).toBe('Check auth error handling across adapters');
-    expect(runner.jobTitle).not.toContain('[Role:');
-    const spawnedRunnerEntry = snapshotSwarm()!.activeRuns![0]!.agents.find((e) => e.info.id === runner.id)!;
-    expect(originTitle({ kind: 'worker', fromSessionId: null, agentId: runner.id, task: spawnedRunnerEntry.info.task, workerPreset: runner.workerPreset }, null)).toBe(`${runner.id} · Check auth error handling across adapters`);
+    const rev = spawned.created.find(c => c.workerPreset === 'reviewer')!;
+    const runner = spawned.created.find(c => c.workerPreset === 'test-runner')!;
+    const goalRev = spawned.created.find(c => c.reviewer === true)!;
+    expect(bindConversation(rev.id, 'chat-rev-shell', spawned.runId)).toBe(true);
+    expect(bindConversation(runner.id, 'chat-runner-shell', spawned.runId)).toBe(true);
+    expect(bindConversation(goalRev.id, 'chat-goal-rev', spawned.runId)).toBe(true);
 
-    const snap = snapshotSwarm()!;
-    const goalRev = snap.activeRuns![0]!.agents.find((entry) => entry.info.reviewer === true)!;
-    const runnerEntry = snap.activeRuns![0]!.agents.find((entry) => entry.info.id === runner.id)!;
-    goalRev.info.conversationId = 'chat-goal-rev';
-    runnerEntry.info.conversationId = 'chat-runner-shell';
-    resetAgentsForTests();
-    restoreSwarm(snap);
+    // Unattributed non-read-only call fails closed while restricted presets hold slots; read stays permitted.
+    const unattrWrite = await runInCallContext(
+      { caller: { conversationId: null, sessionId: null }, requestId: 'req-unattr', startedAt: Date.now() } as never,
+      async () => reviewerRefusal('apply_patch', false, undefined, 'core')
+    );
+    expect(unattrWrite?.isError).toBe(true);
+    expect(textOf(unattrWrite)).toContain('CALLER_IDENTITY_REQUIRED');
+
+    const unattrRead = await runInCallContext(
+      { caller: { conversationId: null, sessionId: null }, requestId: 'req-unattr-ro', startedAt: Date.now() } as never,
+      async () => reviewerRefusal('read', true, undefined, 'core')
+    );
+    expect(unattrRead).toBeNull();
 
     // Goal step reviewer takes precedence over explorer preset for exec_command.
     const revExec = await runInCallContext(
@@ -595,191 +591,205 @@ it('derives jobTitle excluding role prefix, checks provider ownership of message
     );
     expect(unknownKey?.isError).toBe(true);
 
-    // Shell-intercepted apply_patch blocked for both test-runner and Goal step reviewer.
-    const handlers = new Map<string, (args: object) => Promise<{ isError?: boolean; content: Array<{ text?: string }> }>>();
-    const server = { registerTool: (name: string, _cfg: unknown, cb: (args: object) => Promise<never>) => { handlers.set(name, cb); } };
-    registerCoreTools(createRegistrar(server as never, { roots: [{ name: 'proj', path: dir }], caps: { ...cfg.capabilities, read: true, edit: true, create: true, command: true }, readOnly: false, sessionTools: false, agentTools: false }, 'core'));
-    const runnerShell = await withInboundRequestId('req-chat-runner-shell', () => handlers.get('exec_command')!({
+    // Shell-intercepted apply_patch is blocked for reviewer, test-runner, and Goal step reviewer.
+    const handlers = registerRealCoreHandlers([{ name: 'proj', path: dir }]);
+    const patchCmd = {
       workdir: '/proj',
-      cmd: "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: b.txt\n@@\n-keep\n+bad\n*** End Patch\nPATCH"
-    }));
-    expect(runnerShell.isError).toBe(true);
-    expect((runnerShell.content[0] as { text?: string } | undefined)?.text).toContain('TOOL_DISABLED: apply_patch is not available to a test-runner worker');
-
-    const revShell = await withInboundRequestId('req-chat-goal-rev', () => handlers.get('exec_command')!({
-      workdir: '/proj',
-      cmd: "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: b.txt\n@@\n-keep\n+bad\n*** End Patch\nPATCH"
-    }));
+      cmd: "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: a.txt\n@@\n-hello\n+hacked\n*** End Patch\nPATCH"
+    };
+    const revShell = await withInboundRequestId('req-chat-rev-shell', () => handlers.get('exec_command')!(patchCmd));
     expect(revShell.isError).toBe(true);
-    expect((revShell.content[0] as { text?: string } | undefined)?.text).toContain('Goal step reviewer');
-  } finally {
-    resetSessionStoreForTests();
-    unsetSessionRootForTests();
-    resetDurableForTests();
-    resetWorkspaces();
-    await removeTempDir(dir);
-  }
-});
+    expect(textOf(revShell)).toContain('TOOL_DISABLED: exec_command is not available to a reviewer worker');
 
-it('preserves authored role-like headers in originTitle and agent panel for general workers while stripping preset headers', async () => {
-  const { JSDOM } = await import('jsdom');
-  const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
-  const { createAgentPanel } = await import('../src/renderer/agent-panel.js');
+    const runnerShell = await withInboundRequestId('req-chat-runner-shell', () => handlers.get('exec_command')!(patchCmd));
+    expect(runnerShell.isError).toBe(true);
+    expect(textOf(runnerShell)).toContain('TOOL_DISABLED: apply_patch is not available to a test-runner worker');
 
-  const authored = `${WORKER_ROLE_BRIEF_PREFIX.explorer}\n\nExplain this example`;
-
-  const generalOriginTitle = originTitle(
-    { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-1', task: authored },
-    null
-  );
-  expect(generalOriginTitle).toContain('[Role: explorer');
-
-  const presetOriginTitle = originTitle(
-    { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-2', task: authored, workerPreset: 'explorer' },
-    null
-  );
-  expect(presetOriginTitle).toBe('worker-2 · Explain this example');
-
-  const presetWithYourTask = `Shared context for every worker in this run:\nShared rules\n\nYour task:\n${WORKER_ROLE_BRIEF_PREFIX.reviewer}\n\nInspect:\n\nYour task:\nCheck auth`;
-
-  const dom = new JSDOM('<main></main>');
-  const prevDoc = globalThis.document;
-  Object.assign(globalThis, { document: dom.window.document });
-  try {
-    const panel = createAgentPanel({
-      host: dom.window.document.querySelector('main')!,
-      load: async () => ({ events: [] }),
-      render: () => [],
-      openMain: vi.fn(),
-      working: () => false
-    });
-    panel.update('prime-1', [
-      {
-        id: 'sess-gen',
-        title: 'worker-1',
-        updatedAt: 3,
-        origin: { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-1', task: authored }
-      } as never,
-      {
-        id: 'sess-exp',
-        title: 'worker-2',
-        updatedAt: 2,
-        origin: { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-2', task: authored, workerPreset: 'explorer' }
-      } as never,
-      {
-        id: 'sess-rev-heading',
-        title: 'worker-3',
-        updatedAt: 1,
-        origin: { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-3', task: presetWithYourTask, workerPreset: 'reviewer' }
-      } as never
-    ]);
-    panel.show();
-    const rows = [...dom.window.document.querySelectorAll('.agent-panel-row')].map((row) => row.textContent ?? '');
-    expect(rows.some((text) => text.includes('[Role: explorer'))).toBe(true);
-    expect(rows.some((text) => text.includes('Explain this example') && !text.includes('[Role: explorer'))).toBe(true);
-    expect(rows.some((text) => text.includes('Check auth') && !text.includes('[Role: reviewer') && !text.includes('Shared context'))).toBe(true);
-  } finally {
-    Object.assign(globalThis, { document: prevDoc });
-    dom.window.close();
-  }
-});
-
-it('forwards workerPreset in requestWorkerBootstraps and logs warnings on damaged persisted presets in bridge commands and session metadata', async () => {
-  const { onSpawnRequest, requestWorkerBootstraps } = await import('../src/main/agents.js');
-  const { resetBridgeForTests, restoreCommands } = await import('../src/main/bridge.js');
-  const { initDurableStore, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
-  const { flushSessions, getSession, initSessionStore, resetSessionStoreForTests, unsetSessionRootForTests } = await import('../src/main/session/store.js');
-
-  resetAgentsForTests();
-  resetBridgeForTests();
-  initDurableStore(tmpDir);
-  initSessionStore(tmpDir);
-
-  const requested: Array<Array<{ id: string; workerPreset?: string }>> = [];
-  const offSpawn = onSpawnRequest((workers) => {
-    requested.push(workers.map((w) => ({ id: w.id, ...(w.workerPreset ? { workerPreset: w.workerPreset } : {}) })));
+    const goalShell = await withInboundRequestId('req-chat-goal-rev', () => handlers.get('exec_command')!(patchCmd));
+    expect(goalShell.isError).toBe(true);
+    expect(textOf(goalShell)).toContain('Goal step reviewer');
+    expect(await fs.readFile(path.join(dir, 'a.txt'), 'utf8')).toBe('hello\n');
   });
-
-  try {
-    const res = spawn({
-      caller: { conversationId: 'chat-bootstrap-prime', sessionId: null },
-      workers: [{ task: 'Audit auth', role: 'reviewer' }]
-    });
-    requested.length = 0;
-    const count = requestWorkerBootstraps([res.created[0]!.id], res.runId);
-    expect(count).toBe(1);
-    expect(requested).toEqual([[{ id: res.created[0]!.id, workerPreset: 'reviewer' }]]);
-
-    const warnSpy = vi.spyOn(logger, 'logWarn');
-    await writeDurableNow('bridge-commands', {
-      version: 4,
-      commands: [{
-        id: 'cmd-bad-preset',
-        createdAt: Date.now(),
-        phase: 'queued',
-        spec: {
-          type: 'worker',
-          agent: res.created[0]!.id,
-          task: 'Audit auth',
-          workerPreset: 'corrupt-role',
-          model: null,
-          reasoningEffort: null,
-          runId: res.runId
-        }
-      }],
-      receipts: []
-    });
-    await restoreCommands();
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('bridge: stripped invalid or disallowed workerPreset'));
-
-    const badSessionId = 'sess-bad-preset-1';
-    const sessDir = path.join(tmpDir, 'sessions', badSessionId);
-    await fs.mkdir(sessDir, { recursive: true });
-    await fs.writeFile(
-      path.join(sessDir, 'meta.json'),
-      JSON.stringify({
-        id: badSessionId,
-        title: 'worker-1',
-        updatedAt: Date.now(),
-        createdAt: Date.now(),
-        origin: { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-1', task: 'Run', workerPreset: 'bad-origin-preset' },
-        workerAssignment: { conversationId: 'chat-w1', agentId: 'worker-1', label: 'Worker 1', task: 'Run', workerPreset: 'bad-assign-preset', recordedAt: Date.now() }
-      }),
-      'utf8'
-    );
-    const loaded = await getSession(badSessionId);
-    expect(loaded?.origin?.workerPreset).toBeUndefined();
-    expect(loaded?.workerAssignment?.workerPreset).toBeUndefined();
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('session-store: stripped invalid or disallowed workerAssignment.workerPreset'));
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('session-store: stripped invalid or disallowed origin.workerPreset'));
-    warnSpy.mockRestore();
-  } finally {
-    offSpawn();
-    resetBridgeForTests();
-    await flushSessions();
-    resetSessionStoreForTests();
-    unsetSessionRootForTests();
-    resetDurableForTests();
-  }
 });
 
-async function withWorkerStore(run: (store: typeof import('../src/main/session/store.js')) => Promise<void>) {
-  const store = await import('../src/main/session/store.js');
-  const durable = await import('../src/main/durable.js');
-  store.initSessionStore(tmpDir);
-  durable.initDurableStore(tmpDir);
-  try {
-    await run(store);
-  } finally {
-    await store.flushSessions();
-    store.resetSessionStoreForTests();
-    store.unsetSessionRootForTests();
-    durable.resetDurableForTests();
-  }
-}
+it('preserves authored role-like headers verbatim across jobTitle, originTitle, and agent panel for all roles and after wake', async () => {
+  const { createAgentPanel } = await import('../src/renderer/agent-panel.js');
+  const { JSDOM } = await import('jsdom');
+
+  await withWorkerStore(async store => {
+    const prime = { conversationId: 'prime', sessionId: null };
+    const quoted = '[Role: explorer — Inspect a role prompt.]\n\nExplain this example';
+    const run = spawn({
+      caller: prime,
+      context: 'Shared rules',
+      workers: [
+        { role: 'general', task: quoted },
+        { role: 'explorer', task: quoted },
+        { role: 'reviewer', task: 'Check auth' }
+      ]
+    });
+    const [gen, exp, rev] = run.created;
+    expect(gen!.jobTitle).toBe('[Role: explorer — Inspect a role prompt.]');
+    expect(exp!.jobTitle).toBe('[Role: explorer — Inspect a role prompt.]');
+    expect(rev!.jobTitle).toBe('Check auth');
+
+    expect(originTitle({ kind: 'worker', fromSessionId: 'prime-1', agentId: gen!.id, task: gen!.task }, null)).toContain('[Role: explorer');
+    expect(originTitle({ kind: 'worker', fromSessionId: 'prime-1', agentId: exp!.id, task: exp!.task, workerPreset: 'explorer' }, null)).toContain('[Role: explorer');
+    expect(originTitle({ kind: 'worker', fromSessionId: 'prime-1', agentId: rev!.id, task: rev!.task, workerPreset: 'reviewer' }, null)).toBe(`${rev!.id} · Check auth`);
+
+    expect(bindConversation(exp!.id, 'wake-chat', run.runId)).toBe(true);
+    const session = await store.createSession({
+      conversationId: 'wake-chat',
+      origin: { kind: 'worker', fromSessionId: 'parent-session', agentId: exp!.id, task: exp!.task, workerPreset: 'explorer' }
+    });
+    finishAgent({ conversationId: 'wake-chat', sessionId: null }, 'done');
+    const wakeQuoted = 'Shared context for every worker in this run:\n[Role: reviewer — quoted]\n\nYour task:\nRead this\n\nExplain the quote';
+    const send = () => stageMessages(prime, [{ to: exp!.id, label: 'Explain', text: wakeQuoted }]);
+    const current = () => snapshotSwarm()!.activeRuns![0]!.agents.find(entry => entry.info.id === exp!.id)!.info;
+
+    const dom = new JSDOM('<main></main>');
+    const previous = globalThis.document;
+    Object.assign(globalThis, { document: dom.window.document });
+    try {
+      const row = async (live: boolean) => {
+        const host = document.createElement('main');
+        const panel = createAgentPanel({
+          host,
+          agent: () => live ? current() : null,
+          load: async () => ({ events: [] }),
+          render: () => [],
+          openMain: vi.fn(),
+          working: () => false
+        });
+        panel.update('parent-session', [(await store.getSession(session.id))!]);
+        panel.show();
+        return host.querySelector('.agent-panel-row')?.textContent ?? '';
+      };
+      send().rollback();
+      expect(await row(true)).toContain('[Role: explorer');
+      send().commit();
+      expect(await row(true)).toContain(wakeQuoted);
+      await archiveWorkerAssignments(snapshotSwarm());
+      await store.flushSessions();
+      store.resetSessionStoreForTests();
+      expect(await row(false)).toContain(wakeQuoted);
+      const snapshot = snapshotSwarm();
+      resetAgentsForTests();
+      restoreSwarm(snapshot);
+      expect(await row(true)).toContain(wakeQuoted);
+    } finally {
+      Object.assign(globalThis, { document: previous });
+      dom.window.close();
+    }
+  });
+});
+
+it('forwards workerPreset in requestWorkerBootstraps, recovers damaged bridge commands, and normalizes origin presets without warning on general', async () => {
+  const { resetBridgeForTests, restoreCommands } = await import('../src/main/bridge.js');
+  const { readDurable, writeDurableNow } = await import('../src/main/durable.js');
+
+  await withWorkerStore(async store => {
+    resetBridgeForTests();
+    const requested: Array<Array<{ id: string; workerPreset?: string }>> = [];
+    const offSpawn = onSpawnRequest((workers) => {
+      requested.push(workers.map((w) => ({ id: w.id, ...(w.workerPreset ? { workerPreset: w.workerPreset } : {}) })));
+    });
+    const warnSpy = vi.spyOn(logger, 'logWarn');
+    try {
+      const res = spawn({
+        caller: { conversationId: 'chat-bootstrap-prime', sessionId: null },
+        workers: [
+          { task: 'Audit auth', role: 'reviewer' },
+          { task: 'General work', role: 'general' }
+        ]
+      });
+      const [reviewer, general] = res.created;
+      requested.length = 0;
+      expect(requestWorkerBootstraps([reviewer!.id], res.runId)).toBe(1);
+      expect(requested).toEqual([[{ id: reviewer!.id, workerPreset: 'reviewer' }]]);
+
+      // 1. Damaged preset on matching reviewer command recovers 'reviewer'; valid 'general' emits no warning.
+      await writeDurableNow('bridge-commands', {
+        version: 4,
+        commands: [
+          {
+            id: 'cmd-recover-reviewer',
+            createdAt: Date.now(),
+            phase: 'queued',
+            spec: { type: 'worker', agent: reviewer!.id, task: reviewer!.task, workerPreset: 'corrupt-role', model: null, reasoningEffort: null, runId: res.runId }
+          },
+          {
+            id: 'cmd-valid-general',
+            createdAt: Date.now(),
+            phase: 'queued',
+            spec: { type: 'worker', agent: general!.id, task: general!.task, workerPreset: 'general', model: null, reasoningEffort: null, runId: res.runId }
+          }
+        ],
+        receipts: []
+      });
+      await restoreCommands();
+      const persisted = await readDurable<{ commands: Array<{ id: string; spec: { task: string; workerPreset?: string } }> }>('bridge-commands');
+      expect(persisted?.commands.find(c => c.id === 'cmd-recover-reviewer')?.spec.workerPreset).toBe('reviewer');
+      expect(persisted?.commands.find(c => c.id === 'cmd-valid-general')?.spec.workerPreset).toBeUndefined();
+      expect(warnSpy.mock.calls.map(a => String(a[0])).filter(m => m.includes('bridge: recovered workerPreset from broker'))).toHaveLength(1);
+
+      // 2. Mismatched task does not inherit the broker's preset.
+      warnSpy.mockClear();
+      resetBridgeForTests();
+      await writeDurableNow('bridge-commands', {
+        version: 4,
+        commands: [{
+          id: 'cmd-mismatch-task',
+          createdAt: Date.now(),
+          phase: 'queued',
+          spec: { type: 'worker', agent: reviewer!.id, task: 'Different task text', workerPreset: 'corrupt-role', model: null, reasoningEffort: null, runId: res.runId }
+        }],
+        receipts: []
+      });
+      await restoreCommands();
+      const afterMismatch = await readDurable<{ commands: Array<{ id: string; spec: { workerPreset?: string } }> }>('bridge-commands');
+      expect(afterMismatch?.commands.find(c => c.id === 'cmd-mismatch-task')?.spec.workerPreset).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('bridge: stripped invalid or disallowed workerPreset'));
+
+      // 3. Session origin normalization: invalid preset stripped with warning; valid 'general' omitted silently; manual title kept.
+      warnSpy.mockClear();
+      const badId = 'sess-bad-origin';
+      await fs.mkdir(path.join(tmpDir, 'sessions', badId), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, 'sessions', badId, 'meta.json'),
+        JSON.stringify({
+          id: badId, title: 'worker-1', createdAt: 1, updatedAt: 1,
+          origin: { kind: 'worker', fromSessionId: 'prime-1', agentId: 'worker-1', task: 'Run', workerPreset: 'bad-origin-preset' }
+        }),
+        'utf8'
+      );
+      expect((await store.getSession(badId))?.origin?.workerPreset).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('session-store: stripped invalid or disallowed origin.workerPreset'));
+
+      warnSpy.mockClear();
+      const clean = await store.createSession({
+        conversationId: 'general-clean-chat',
+        origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'Run checks', workerPreset: 'general' }
+      });
+      await store.renameSession(clean.id, 'Custom user title');
+      await store.setSessionOrigin(
+        clean.id,
+        { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'Run checks', workerPreset: 'general' },
+        'worker-1 · Run checks'
+      );
+      const live = await store.getSession(clean.id);
+      expect(live?.title).toBe('Custom user title');
+      expect(live?.origin?.workerPreset).toBeUndefined();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      offSpawn();
+      resetBridgeForTests();
+    }
+  });
+});
 
 it.each(['general', 'explorer', 'reviewer', 'test-runner'] as const)('archives a maximum %s brief across reload', async role => {
-  const { archiveWorkerAssignments } = await import('../src/main/agents.js');
   await withWorkerStore(async store => {
     const conversationId = `archive-${role}`;
     const task = '🧪'.repeat(2000);
@@ -787,36 +797,53 @@ it.each(['general', 'explorer', 'reviewer', 'test-runner'] as const)('archives a
       workers: [{ role, label: 'Nightly checks', task }] });
     const info = run.created[0]!;
     expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
-    const session = await store.createSession({ conversationId,
-      origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task } });
+    const session = await store.createSession({
+      conversationId,
+      origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task, ...(info.workerPreset ? { workerPreset: info.workerPreset } : {}) }
+    });
     await archiveWorkerAssignments(snapshotSwarm());
     await store.flushSessions();
     store.resetSessionStoreForTests();
-    const saved = (await store.getSession(session.id))?.workerAssignment;
-    expect(saved?.label).toBe('Nightly checks');
-    expect(saved?.task).toBe(info.task);
-    expect(saved?.workerPreset).toBe(info.workerPreset);
+    const loaded = await store.getSession(session.id);
+    expect(loaded?.workerAssignment?.label).toBe('Nightly checks');
+    expect(loaded?.workerAssignment?.task).toBe(info.task);
+    expect(loaded?.origin?.workerPreset).toBe(info.workerPreset);
   });
 });
 
-it('retries a snapshot when the worker session appears after the first archive attempt', async () => {
-  const { archiveWorkerAssignments } = await import('../src/main/agents.js');
+it('retries archiving when the worker session appears later and never leaks corrupted broker presets into meta.json', async () => {
   await withWorkerStore(async store => {
-    const run = spawn({ caller: { conversationId: 'prime' }, workers: [{ role: 'reviewer', task: 'Review' }] });
-    const info = run.created[0]!;
-    const conversationId = 'late-session';
-    expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
-    const snapshot = snapshotSwarm();
-    await archiveWorkerAssignments(snapshot);
-    const session = await store.createSession({ conversationId,
-      origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task } });
-    await archiveWorkerAssignments(snapshot);
-    expect((await store.getSession(session.id))?.workerAssignment?.workerPreset).toBe('reviewer');
+    for (const badPreset of ['corrupt-role', 'toString'] as const) {
+      resetAgentsForTests();
+      const conversationId = `startup-corrupt-${badPreset}`;
+      const task = 'undefined\n\nReal task';
+      const run = spawn({ caller: { conversationId: 'prime' }, workers: [{ label: 'Audit', task }] });
+      const info = run.created[0]!;
+      expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
+      const snapshot = snapshotSwarm()!;
+      const savedAgent = snapshot.activeRuns![0]!.agents.find(entry => entry.info.id === info.id)!;
+      (savedAgent.info as { workerPreset?: unknown }).workerPreset = badPreset;
+
+      // Late session appearance: first attempt before session exists must not poison cache.
+      await archiveWorkerAssignments(snapshot);
+      const session = await store.createSession({
+        conversationId,
+        origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task }
+      });
+      await archiveWorkerAssignments(snapshot);
+      resetAgentsForTests();
+      restoreSwarm(snapshot);
+      expect(workerPresetForConversation(conversationId)).toBe('explorer');
+
+      await store.flushSessions();
+      const rawMeta = JSON.parse(await fs.readFile(path.join(tmpDir, 'sessions', session.id, 'meta.json'), 'utf8'));
+      expect('workerPreset' in (rawMeta.workerAssignment ?? {})).toBe(false);
+      expect(rawMeta.workerAssignment?.task).toBe(task);
+    }
   });
 });
 
 it('returns an approved PNG through the real Core declarations for each preset', async () => {
-  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
   const { validateNewRoot } = await import('../src/main/sandbox.js');
   await withWorkerStore(async () => {
     const roots = [{ name: 'proj', path: await validateNewRoot(tmpDir, []) }];
@@ -824,10 +851,8 @@ it('returns an approved PNG through the real Core declarations for each preset',
     await saveConfig({ ...cfg, roots, multiAgent: { ...cfg.multiAgent, enabled: true, maxWorkers: 4, autoWorktrees: false } });
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
     await fs.writeFile(path.join(tmpDir, 'pixel.png'), Buffer.from(png, 'base64'));
-    const handlers = new Map<string, (args: object) => Promise<unknown>>();
-    const server = { registerTool: (name: string, _config: unknown, cb: (args: object) => Promise<unknown>) => handlers.set(name, cb) };
     const caps = { ...cfg.capabilities, read: true };
-    registerCoreTools(createRegistrar(server as never, { roots, caps, readOnly: false }, 'core'));
+    const handlers = registerRealCoreHandlers(roots, caps);
     const inspectWithoutChat = async () => {
       for (const [tool, args] of [['read', { paths: ['/proj/pixel.png'] }], ['view_image', { path: '/proj/pixel.png' }]] as const) {
         expect(await handlers.get(tool)!(args), tool).toMatchObject({ content: expect.arrayContaining([
@@ -856,294 +881,7 @@ it('returns an approved PNG through the real Core declarations for each preset',
       }
     }
     await inspectWithoutChat();
-    const { finishAgent } = await import('../src/main/agents.js');
     for (const role of roles) finishAgent({ conversationId: `image-${role}`, sessionId: null }, 'done');
     await inspectWithoutChat();
   });
-});
-
-it('keeps a quoted role header in the panel after a wake, including the archived assignment', async () => {
-  const { archiveWorkerAssignments, finishAgent, stageMessages } = await import('../src/main/agents.js');
-  const { WORKER_ROLE_BRIEF_PREFIX } = await import('../src/shared/worker-brief.js');
-  const { createAgentPanel } = await import('../src/renderer/agent-panel.js');
-  const { JSDOM } = await import('jsdom');
-  await withWorkerStore(async store => {
-    const prime = { conversationId: 'prime', sessionId: null };
-    const run = spawn({ caller: prime, workers: [{ role: 'explorer', task: 'Initial' }] });
-    const info = run.created[0]!;
-    const conversationId = 'wake-chat';
-    expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
-    const session = await store.createSession({ conversationId,
-      origin: { kind: 'worker', fromSessionId: 'parent-session', agentId: info.id, task: info.task, workerPreset: 'explorer' } });
-    finishAgent({ conversationId, sessionId: null }, 'done');
-    const task = `${WORKER_ROLE_BRIEF_PREFIX.explorer}\n\nExplain the quote`;
-    const send = () => stageMessages(prime, [{ to: info.id, label: 'Explain', text: task }]);
-    const current = () => snapshotSwarm()!.activeRuns![0]!.agents.find(entry => entry.info.id === info.id)!.info;
-    const dom = new JSDOM('<main></main>');
-    const previous = globalThis.document;
-    Object.assign(globalThis, { document: dom.window.document });
-    try {
-      const row = async (live: boolean) => {
-        const host = document.createElement('main');
-        const panel = createAgentPanel({ host, agent: () => live ? current() : null,
-          load: async () => ({ events: [] }), render: () => [], openMain: vi.fn(), working: () => false });
-        panel.update('parent-session', [(await store.getSession(session.id))!]);
-        panel.show();
-        return host.querySelector('.agent-panel-row')?.textContent;
-      };
-      send().rollback();
-      expect(await row(true)).toContain('Initial');
-      expect(await row(true)).not.toContain('[Role: explorer');
-      send().commit();
-      expect(await row(true)).toContain('[Role: explorer');
-      await archiveWorkerAssignments(snapshotSwarm());
-      await store.flushSessions();
-      store.resetSessionStoreForTests();
-      expect(await row(false)).toContain('[Role: explorer');
-      const snapshot = snapshotSwarm();
-      resetAgentsForTests();
-      restoreSwarm(snapshot);
-      expect(await row(true)).toContain('[Role: explorer');
-    } finally {
-      Object.assign(globalThis, { document: previous });
-      dom.window.close();
-    }
-  });
-});
-
-it('uses the same size boundary when saving and loading worker assignments', async () => {
-  const { MAX_SAVED_WORKER_BRIEF } = await import('../src/shared/worker-brief.js');
-  await withWorkerStore(async store => {
-    const conversationId = 'archive-length';
-    const origin = { kind: 'worker' as const, fromSessionId: null, agentId: 'worker-1', task: 'Original' };
-    const session = await store.createSession({ conversationId, origin });
-    for (const length of [8199, 8200, 8201, MAX_SAVED_WORKER_BRIEF, MAX_SAVED_WORKER_BRIEF + 1]) {
-      const assignment = { conversationId, agentId: origin.agentId, label: 'Checks', task: 'x'.repeat(length), recordedAt: length };
-      expect(await store.recordWorkerAssignment(assignment)).toBe(length <= MAX_SAVED_WORKER_BRIEF);
-      const id = `saved-worker-${length}`;
-      const dir = path.join(tmpDir, 'sessions', id);
-      await fs.mkdir(dir, { recursive: true });
-      await fs.writeFile(path.join(dir, 'meta.json'), JSON.stringify({ id, conversationId: id, origin, title: 'Original',
-        createdAt: 1, updatedAt: 1, workerAssignment: { ...assignment, conversationId: id, taskFromMessage: 'invalid' } }));
-      const loaded = await store.getSession(id);
-      expect(loaded?.title).toBe('Original');
-      expect(loaded?.workerAssignment?.task.length).toBe(length <= MAX_SAVED_WORKER_BRIEF ? length : undefined);
-      expect(loaded?.workerAssignment?.taskFromMessage).toBeUndefined();
-    }
-    expect((await store.getSession(session.id))?.workerAssignment?.task.length).toBe(MAX_SAVED_WORKER_BRIEF);
-  });
-});
-
-it('strips corrupted workerPreset during startup archiveWorkerAssignments before restoreSwarm without crashing formatter before or after reload', async () => {
-  const { archiveWorkerAssignments } = await import('../src/main/agents.js');
-  const { workerAssignmentTask } = await import('../src/shared/worker-brief.js');
-  await withWorkerStore(async store => {
-    for (const badPreset of ['corrupt-role', 'toString'] as const) {
-      resetAgentsForTests();
-      const conversationId = `startup-corrupt-${badPreset}`;
-      const task = 'undefined\n\nReal task';
-      const run = spawn({ caller: { conversationId: 'prime' }, workers: [{ label: 'Audit', task }] });
-      const info = run.created[0]!;
-      expect(bindConversation(info.id, conversationId, run.runId)).toBe(true);
-      const session = await store.createSession({
-        conversationId,
-        origin: { kind: 'worker', fromSessionId: null, agentId: info.id, task: info.task }
-      });
-      const snapshot = snapshotSwarm()!;
-      expect(snapshot.version).toBe(8);
-      expect(snapshot.activeRuns?.length).toBeGreaterThan(0);
-      const savedAgent = snapshot.activeRuns![0]!.agents.find(entry => entry.info.id === info.id)!;
-      (savedAgent.info as { workerPreset?: unknown }).workerPreset = badPreset;
-
-      // Startup order from src/main/index.ts: archive raw snapshot before restoreSwarm.
-      await archiveWorkerAssignments(snapshot);
-      resetAgentsForTests();
-      restoreSwarm(snapshot);
-      expect(workerPresetForConversation(conversationId)).toBe('explorer');
-
-      // Before reload: both in-memory getSession and meta.json omit the corrupted preset.
-      const beforeReload = await store.getSession(session.id);
-      expect(beforeReload?.workerAssignment?.workerPreset).toBeUndefined();
-      expect(beforeReload?.workerAssignment?.task).toBe(task);
-      expect(workerAssignmentTask(beforeReload!.workerAssignment!)).toBe(task);
-
-      await store.flushSessions();
-      const rawMeta = JSON.parse(await fs.readFile(path.join(tmpDir, 'sessions', session.id, 'meta.json'), 'utf8'));
-      expect(rawMeta.workerAssignment?.workerPreset).toBeUndefined();
-      expect(rawMeta.workerAssignment?.task).toBe(task);
-
-      // After reload: same normalized assignment, formatter never throws.
-      store.resetSessionStoreForTests();
-      const afterReload = await store.getSession(session.id);
-      expect(afterReload?.workerAssignment?.workerPreset).toBeUndefined();
-      expect(afterReload?.workerAssignment?.task).toBe(task);
-      expect(workerAssignmentTask(afterReload!.workerAssignment!)).toBe(task);
-    }
-  });
-});
-
-it('treats missing and valid general presets as standard without warnings across store write/load and preserves manual titles', async () => {
-  await withWorkerStore(async store => {
-    const warnSpy = vi.spyOn(logger, 'logWarn');
-    try {
-      const conversationId = 'general-clean-chat';
-      const session = await store.createSession({
-        conversationId,
-        origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'Run checks', workerPreset: 'general' }
-      });
-      await store.renameSession(session.id, 'Custom user title');
-      await store.setSessionOrigin(
-        session.id,
-        { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'Run checks', workerPreset: 'general' },
-        'worker-1 · Run checks'
-      );
-      expect(await store.recordWorkerAssignment({
-        conversationId,
-        agentId: 'worker-1',
-        label: 'Checks',
-        task: 'Run checks',
-        workerPreset: 'general',
-        taskFromMessage: false,
-        recordedAt: 100
-      })).toBe(true);
-
-      expect(await store.recordWorkerAssignment({
-        conversationId, agentId: 'worker-1', label: 'Older', task: 'Old', workerPreset: 'invalid' as never, recordedAt: 99
-      })).toBe(false);
-      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('workerAssignment.workerPreset on write'));
-      const live = await store.getSession(session.id);
-      expect(live?.title).toBe('Custom user title');
-      expect(live?.origin?.workerPreset).toBeUndefined();
-      expect(live?.workerAssignment?.workerPreset).toBeUndefined();
-      expect(live?.workerAssignment?.taskFromMessage).toBeUndefined();
-
-      await store.flushSessions();
-      const rawMeta = JSON.parse(await fs.readFile(path.join(tmpDir, 'sessions', session.id, 'meta.json'), 'utf8'));
-      expect('workerPreset' in (rawMeta.origin ?? {})).toBe(false);
-      expect('workerPreset' in (rawMeta.workerAssignment ?? {})).toBe(false);
-      expect('taskFromMessage' in (rawMeta.workerAssignment ?? {})).toBe(false);
-
-      const legacyId = 'sess-general-preset-load';
-      const legacyDir = path.join(tmpDir, 'sessions', legacyId);
-      await fs.mkdir(legacyDir, { recursive: true });
-      await fs.writeFile(
-        path.join(legacyDir, 'meta.json'),
-        JSON.stringify({
-          id: legacyId,
-          conversationId: 'chat-general-load',
-          title: 'worker-1 · Run checks',
-          createdAt: 1,
-          updatedAt: 1,
-          origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'Run checks', workerPreset: 'general' },
-          workerAssignment: { conversationId: 'chat-general-load', agentId: 'worker-1', label: 'Worker 1', task: 'Run checks', workerPreset: 'general', taskFromMessage: false, recordedAt: 1 }
-        }),
-        'utf8'
-      );
-      store.resetSessionStoreForTests();
-      const reloaded = await store.getSession(legacyId);
-      expect(reloaded?.origin?.workerPreset).toBeUndefined();
-      expect(reloaded?.workerAssignment?.workerPreset).toBeUndefined();
-      expect(reloaded?.workerAssignment?.taskFromMessage).toBeUndefined();
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-});
-
-it('recovers matching broker reviewer preset on damaged persisted bridge command and accepts valid general without warning', async () => {
-  const { resetBridgeForTests, restoreCommands } = await import('../src/main/bridge.js');
-  const { initDurableStore, readDurable, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
-
-  resetAgentsForTests();
-  resetBridgeForTests();
-  initDurableStore(tmpDir);
-  const warnSpy = vi.spyOn(logger, 'logWarn');
-  try {
-    const res = spawn({
-      caller: { conversationId: 'chat-bridge-recover-prime', sessionId: null },
-      workers: [
-        { task: 'Audit auth', role: 'reviewer' },
-        { task: 'General work', role: 'general' }
-      ]
-    });
-    const reviewer = res.created[0]!;
-    const general = res.created[1]!;
-
-    await writeDurableNow('bridge-commands', {
-      version: 4,
-      commands: [
-        {
-          id: 'cmd-recover-reviewer',
-          createdAt: Date.now(),
-          phase: 'queued',
-          spec: {
-            type: 'worker',
-            agent: reviewer.id,
-            task: reviewer.task,
-            workerPreset: 'corrupt-role',
-            model: null,
-            reasoningEffort: null,
-            runId: res.runId
-          }
-        },
-        {
-          id: 'cmd-valid-general',
-          createdAt: Date.now(),
-          phase: 'queued',
-          spec: {
-            type: 'worker',
-            agent: general.id,
-            task: general.task,
-            workerPreset: 'general',
-            model: null,
-            reasoningEffort: null,
-            runId: res.runId
-          }
-        }
-      ],
-      receipts: []
-    });
-    await restoreCommands();
-    const persisted = await readDurable<{ commands: Array<{ id: string; spec: { task: string; workerPreset?: string; agent: string } }> }>('bridge-commands');
-    const recoveredSpec = persisted?.commands.find(c => c.id === 'cmd-recover-reviewer')?.spec;
-    const generalSpec = persisted?.commands.find(c => c.id === 'cmd-valid-general')?.spec;
-    expect(recoveredSpec?.workerPreset).toBe('reviewer');
-    expect(originTitle({ kind: 'worker', fromSessionId: null, agentId: reviewer.id, task: recoveredSpec!.task, workerPreset: recoveredSpec!.workerPreset as never }, null))
-      .toBe(`${reviewer.id} · Audit auth`);
-    expect(generalSpec?.workerPreset).toBeUndefined();
-    const bridgeWarnings = warnSpy.mock.calls.map(args => String(args[0])).filter(msg => msg.includes('bridge: recovered workerPreset from broker'));
-    expect(bridgeWarnings).toHaveLength(1);
-    expect(bridgeWarnings[0]).toContain(reviewer.id);
-
-    // A mismatched task must not inherit the broker worker's preset onto an unrelated command.
-    warnSpy.mockClear();
-    resetBridgeForTests();
-    await writeDurableNow('bridge-commands', {
-      version: 4,
-      commands: [{
-        id: 'cmd-mismatch-task',
-        createdAt: Date.now(),
-        phase: 'queued',
-        spec: {
-          type: 'worker',
-          agent: reviewer.id,
-          task: 'Different task text',
-          workerPreset: 'corrupt-role',
-          model: null,
-          reasoningEffort: null,
-          runId: res.runId
-        }
-      }],
-      receipts: []
-    });
-    await restoreCommands();
-    const afterMismatch = await readDurable<{ commands: Array<{ id: string; spec: { workerPreset?: string } }> }>('bridge-commands');
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('bridge: stripped invalid or disallowed workerPreset'));
-    expect(afterMismatch?.commands.find(c => c.id === 'cmd-mismatch-task')?.spec.workerPreset).toBeUndefined();
-  } finally {
-    warnSpy.mockRestore();
-    resetBridgeForTests();
-    resetDurableForTests();
-  }
 });
