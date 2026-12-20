@@ -1722,11 +1722,11 @@ export function isReviewerConversation(conversationId: string | null | undefined
     member.info.reviewer === true && member.info.conversationId === conversationId));
 }
 
-/** Whether any live or parked family currently holds a non-general restricted worker preset. */
+/** Only slot holders require unrelated calls to wait. Known chats retain their preset after finish. */
 export function hasRestrictedPresetWorkers(): boolean {
   return allFamilies().some(owner =>
     [...owner.agents.values()].some(
-      member => member.info.role === 'worker' && member.info.workerPreset && member.info.workerPreset !== 'general'
+      ({ info }) => info.role === 'worker' && occupiesSlot(info.state) && info.workerPreset && info.workerPreset !== 'general'
     )
   );
 }

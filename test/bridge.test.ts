@@ -23289,7 +23289,7 @@ describe('worker preset metadata over bridge', () => {
       expect(afterWake?.origin?.workerPreset).toBe('reviewer');
       expect(afterWake?.origin?.task).toBe(reviewer.task);
 
-      const bridgeWarnings = warn.mock.calls.map(args => String(args[0])).filter(msg => msg.includes('bridge: stripped invalid'));
+      const bridgeWarnings = warn.mock.calls.map(args => String(args[0])).filter(msg => msg.includes('bridge: recovered workerPreset from broker'));
       expect(bridgeWarnings).toHaveLength(1);
     } finally {
       warn.mockRestore();

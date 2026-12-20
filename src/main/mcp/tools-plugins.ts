@@ -9,11 +9,15 @@ import { canAddCodeMode, codeModeDeclaration, codeModeHandler } from './code-mod
 import { toolSchemaJson } from './tool-declarations.js';
 import { codeModeSchema } from './code-mode-runtime.js';
 
+function pluginReadOnly(name: string): boolean {
+  return pluginManager.tools().find(tool => tool.name === name)?.annotations?.readOnlyHint === true;
+}
+
 /** Shared by direct and nested plugin calls; the manager remains schema/admission authority. */
 async function runPluginTool(name: string, args: unknown): Promise<ToolResult> {
   if (getConfig().readOnly) return pluginManager.redactResult(fail('TOOL_DISABLED: external plugins are unavailable while CoS read-only mode is on.')) as ToolResult;
   // The Goal step reviewer only reads (#1832): a plugin tool its plugin did not mark read-only is refused.
-  const refused = reviewerRefusal(name, pluginManager.tools().find(tool => tool.name === name)?.annotations?.readOnlyHint === true);
+  const refused = reviewerRefusal(name, pluginReadOnly(name), args, 'plugins');
   if (refused) return refused;
   if (!args || typeof args !== 'object' || Array.isArray(args)) return fail('INVALID_ARGUMENTS: plugin arguments must be an object.');
   return await pluginManager.call(name, args as Record<string, unknown>, noteOutcome) as ToolResult;
@@ -44,7 +48,7 @@ export function registerPluginTools(server: McpServer, setupProfileId: string | 
           return pluginManager.redactResult(parsed.success ? await runCode(parsed.data) : fail('INVALID_ARGUMENTS: exec requires a code string.')) as ToolResult;
         }
         return runPluginTool(request.params.name, request.params.arguments ?? {});
-      }, undefined, setupProfileId);
+      }, undefined, setupProfileId, undefined, !pluginReadOnly(request.params.name));
     return server.server.projectCallToolResult(result, tool?.outputSchema);
   });
   return tools.map(tool => ({ ...tool, description: tool.description ?? '' }));

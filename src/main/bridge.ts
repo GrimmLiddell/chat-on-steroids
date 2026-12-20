@@ -13899,7 +13899,8 @@ function restoredCommandSpec(version: number, raw: Partial<CommandSpec>): Comman
       if (brokerPreset && brokerWorker.taskFromMessage !== true && brokerWorker.task === task) {
         validPreset = brokerPreset;
       }
-      logWarn(`bridge: stripped invalid or disallowed workerPreset from persisted worker command for ${worker.agent}`);
+      const action = validPreset ? 'recovered workerPreset from broker' : 'stripped invalid or disallowed workerPreset';
+      logWarn(`bridge: ${action} (persisted command, worker ${worker.agent})`);
     }
     return {
       type: 'worker',

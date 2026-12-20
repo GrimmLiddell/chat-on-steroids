@@ -4494,11 +4494,11 @@ export async function recordWorkerAssignment(assignment: WorkerAssignmentSummary
     const current = entry.summary;
     if (current.conversationId !== normalized.conversationId || current.origin?.kind !== 'worker' ||
         current.origin.agentId !== normalized.agentId) return false;
+    const previous = current.workerAssignment;
+    if (previous && previous.recordedAt > normalized.recordedAt) return false;
     if (invalid) {
       logWarn(`session-store: stripped invalid or disallowed workerAssignment.workerPreset on write for session ${summary.id}`);
     }
-    const previous = current.workerAssignment;
-    if (previous && previous.recordedAt > normalized.recordedAt) return false;
     if (previous && previous.conversationId === normalized.conversationId && previous.label === normalized.label &&
         previous.task === normalized.task && previous.taskFromMessage === normalized.taskFromMessage &&
         previous.workerPreset === normalized.workerPreset) return true;

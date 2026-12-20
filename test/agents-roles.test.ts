@@ -20,6 +20,7 @@ vi.mock('electron', () => ({
 
 vi.mock('../src/main/session/recorder.js', async (original) => ({
   ...await original<typeof import('../src/main/session/recorder.js')>(),
+  awaitFreshCallOrigin: vi.fn(async () => null),
   freshCallOrigin: (_tool: string, _at: number, request: string | null) =>
     request?.startsWith('req-') ? request.slice(4) : null,
   recordToolCall: async () => null
@@ -36,6 +37,7 @@ vi.mock('../src/main/session/input.js', () => ({
   TOOL_INPUT_HEADER: '\n--- New instructions from the user ---\n'
 }));
 
+const recorder = await import('../src/main/session/recorder.js');
 const logger = await import('../src/main/logger.js');
 const { originTitle } = await import('../src/shared/session.js');
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
@@ -56,6 +58,7 @@ const { removeTempDir } = await import('./helpers.js');
 let tmpDir = '';
 
 beforeEach(async () => {
+  vi.mocked(recorder.awaitFreshCallOrigin).mockReset();
   ran.calls.length = 0;
   resetAgentsForTests();
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cos-agent-roles-'));
@@ -97,9 +100,72 @@ function buildKernelCaller() {
   tool('exec_command', false);
   tool('write_stdin', false);
   tool('agents', false);
-  return (name: string, chat: string, args: object = {}) =>
-    withInboundRequestId(`req-${chat}`, () => calls.get(name)!(args));
+  return (name: string, chat: string | null, args: object = {}, providerKey?: string) =>
+    withInboundRequestId(chat ? `req-${chat}` : `unknown-${name}`, () => calls.get(name)!(args), undefined, undefined, false, providerKey);
 }
+
+it('skips the preset wait only for the owning provider on agents calls', async () => {
+  const key = 'a'.repeat(64);
+  spawn({ caller: { conversationId: null, sessionId: null, providerSessionKey: key }, workers: [{ role: 'explorer', task: 'Inspect' }] });
+  const call = buildKernelCaller();
+  expect((await call('agents', null, { action: 'status' }, key)).isError).not.toBe(true);
+  expect(recorder.awaitFreshCallOrigin).not.toHaveBeenCalled();
+  expect((await call('agents', null, { action: 'status' }, 'b'.repeat(64))).isError).toBe(true);
+  expect((await call('exec_command', null, { cmd: 'pwd' }, key)).isError).toBe(true);
+  expect(recorder.awaitFreshCallOrigin).toHaveBeenCalledTimes(2);
+  expect(ran.calls).toEqual(['agents']);
+});
+
+it('stops holding unrelated calls after finish and reinstates the hold during wake', async () => {
+  const { finishAgent, stageMessages } = await import('../src/main/agents.js');
+  const prime = { conversationId: 'prime', sessionId: null };
+  const run = spawn({ caller: prime, workers: [{ role: 'explorer', task: 'Inspect' }] });
+  const id = run.created[0]!.id;
+  expect(bindConversation(id, 'worker', run.runId)).toBe(true);
+  finishAgent({ conversationId: 'worker', sessionId: null }, 'done');
+  const call = buildKernelCaller();
+  expect((await call('agents', null, { action: 'status' })).isError).not.toBe(true);
+  expect((await call('apply_patch', 'worker')).isError).toBe(true);
+  expect(recorder.awaitFreshCallOrigin).not.toHaveBeenCalled();
+  const wake = stageMessages(prime, [{ to: id, text: 'Inspect again' }]);
+  try {
+    expect((await call('agents', null, { action: 'status' })).isError).toBe(true);
+    expect(recorder.awaitFreshCallOrigin).toHaveBeenCalledTimes(1);
+  } finally {
+    wake.rollback();
+  }
+});
+
+it('waits for page evidence on plugin writes but not reads, then applies the resolved role', async () => {
+  const { pluginManager } = await import('../src/main/plugins/manager.js');
+  const { registerPluginTools } = await import('../src/main/mcp/tools-plugins.js');
+  const run = spawn({ caller: { conversationId: 'prime', sessionId: null }, workers: [{ role: 'explorer', task: 'Inspect' }] });
+  expect(bindConversation(run.created[0]!.id, 'worker', run.runId)).toBe(true);
+  const tools = vi.spyOn(pluginManager, 'tools').mockImplementation(() => ['inspect', 'change'].map(name => ({
+    name, inputSchema: { type: 'object' as const }, annotations: { readOnlyHint: name === 'inspect' }
+  })));
+  const invoke = vi.spyOn(pluginManager, 'call').mockResolvedValue({ content: [] });
+  try {
+    type Handler = (request: { params: { name: string } }, context: object) => Promise<{ isError?: boolean }>;
+    let handler: Handler;
+    registerPluginTools({ server: {
+      setRequestHandler(method: string, callback: Handler) { if (method === 'tools/call') handler = callback; },
+      projectCallToolResult: (result: unknown) => result
+    } } as never);
+    const call = (name: string, id: string) => withInboundRequestId(id, () => handler({ params: { name } }, {}));
+    expect((await call('inspect', 'read')).isError).not.toBe(true);
+    expect(recorder.awaitFreshCallOrigin).not.toHaveBeenCalled();
+    vi.mocked(recorder.awaitFreshCallOrigin).mockResolvedValueOnce('prime').mockResolvedValueOnce('worker');
+    expect((await call('change', 'owner')).isError).not.toBe(true);
+    expect((await call('change', 'restricted')).isError).toBe(true);
+    expect((await call('change', 'unknown')).isError).toBe(true);
+    expect(recorder.awaitFreshCallOrigin).toHaveBeenCalledTimes(3);
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(['inspect', 'change']);
+  } finally {
+    invoke.mockRestore();
+    tools.mockRestore();
+  }
+});
 
 it('spawns workers with role presets, default labels, brief instructions, and kernel tool guards', async () => {
   const result = spawn({
@@ -835,6 +901,10 @@ it('treats missing and valid general presets as standard without warnings across
         recordedAt: 100
       })).toBe(true);
 
+      expect(await store.recordWorkerAssignment({
+        conversationId, agentId: 'worker-1', label: 'Older', task: 'Old', workerPreset: 'invalid' as never, recordedAt: 99
+      })).toBe(false);
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('workerAssignment.workerPreset on write'));
       const live = await store.getSession(session.id);
       expect(live?.title).toBe('Custom user title');
       expect(live?.origin?.workerPreset).toBeUndefined();
@@ -936,7 +1006,7 @@ it('recovers matching broker reviewer preset on damaged persisted bridge command
     expect(originTitle({ kind: 'worker', fromSessionId: null, agentId: reviewer.id, task: recoveredSpec!.task, workerPreset: recoveredSpec!.workerPreset as never }, null))
       .toBe(`${reviewer.id} · Audit auth`);
     expect(generalSpec?.workerPreset).toBeUndefined();
-    const bridgeWarnings = warnSpy.mock.calls.map(args => String(args[0])).filter(msg => msg.includes('bridge: stripped invalid'));
+    const bridgeWarnings = warnSpy.mock.calls.map(args => String(args[0])).filter(msg => msg.includes('bridge: recovered workerPreset from broker'));
     expect(bridgeWarnings).toHaveLength(1);
     expect(bridgeWarnings[0]).toContain(reviewer.id);
 
@@ -963,6 +1033,7 @@ it('recovers matching broker reviewer preset on damaged persisted bridge command
     });
     await restoreCommands();
     const afterMismatch = await readDurable<{ commands: Array<{ id: string; spec: { workerPreset?: string } }> }>('bridge-commands');
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('bridge: stripped invalid or disallowed workerPreset'));
     expect(afterMismatch?.commands.find(c => c.id === 'cmd-mismatch-task')?.spec.workerPreset).toBeUndefined();
   } finally {
     warnSpy.mockRestore();

@@ -932,7 +932,8 @@ async function dispatchTracked(
   }
   // A preset can require exact attribution even for self-contained calls such as agents status.
   // Give the page the same ingress window, not a second wait after a workspace hold.
-  if (!nested && requestId && !context.caller.conversationId && presetNeedsIdentity && hasRestrictedPresetWorkers()) {
+  if (!nested && requestId && !context.caller.conversationId && presetNeedsIdentity &&
+      hasRestrictedPresetWorkers() && !trustedProviderPrime(name, context.caller, surface)) {
     const remaining = identityWindow(IDENTITY_EVIDENCE_MS - (Date.now() - startedAt));
     if (remaining > 0) setCallerConversation(context, await holdForPageEvidence('worker_preset',
       'Worker presets need a proven chat to select the applicable role.', name, surface, startedAt, remaining, requestId));
@@ -1787,6 +1788,13 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
   };
 }
 
+function trustedProviderPrime(name: string, caller?: CallContext['caller'], surface?: SurfaceId): boolean {
+  const key = caller?.providerSessionKey;
+  return (surface === undefined || surface === 'core') && name === 'agents' &&
+    validProviderSessionKey(key) && !providerSessionConflicting(key) &&
+    agentFamiliesForCaller({ conversationId: null, sessionId: null, providerSessionKey: key, setupProfileId: caller?.setupProfileId }).length > 0;
+}
+
 // The copied Codex ToolSpec has no annotations. Core still enforces Read and the approved path.
 function isPresetInspection(name: string, surface?: SurfaceId): boolean {
   return surface === 'core' && name === 'view_image';
@@ -1822,19 +1830,11 @@ export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown,
   }
 
   if (isPresetInspection(name, surface)) return null;
-  if (!conversationId && hasRestrictedPresetWorkers()) {
-    const providerKey = call?.caller.providerSessionKey ?? null;
-    const trustedProviderPrime =
-      name === 'agents' &&
-      validProviderSessionKey(providerKey) &&
-      !providerSessionConflicting(providerKey) &&
-      agentFamiliesForCaller({ conversationId: null, sessionId: null, providerSessionKey: providerKey }).length > 0;
-    if (!trustedProviderPrime) {
-      logInfo(`agent preset guard: ${what} refused for unattributed call while restricted worker presets exist`);
-      return failIdentity(
-        `CALLER_IDENTITY_REQUIRED: ${what} cannot run without a proven conversation identity while restricted worker role presets are active. Retry after the extension reconnects.`
-      );
-    }
+  if (!conversationId && hasRestrictedPresetWorkers() && !trustedProviderPrime(name, call?.caller, surface)) {
+    logInfo(`agent preset guard: ${what} refused for unattributed call while restricted worker presets exist`);
+    return failIdentity(
+      `CALLER_IDENTITY_REQUIRED: ${what} cannot run without a proven conversation identity while restricted worker role presets are active. Retry after the extension reconnects.`
+    );
   }
 
   if (coordination || (conversationId && goalReviewer)) return null;
