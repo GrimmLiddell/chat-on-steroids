@@ -39,16 +39,17 @@ export function registerPluginTools(server: McpServer, setupProfileId: string | 
   server.server.setRequestHandler('tools/list', async () => ({ tools }));
   server.server.setRequestHandler('tools/call', async (request, context) => {
     const tool = tools.find(item => item.name === request.params.name);
+    const scripted = request.params.name === 'exec' && codeMode;
     const result = await dispatch(request.params.name, request.params.arguments ?? {}, context.sessionId ?? null,
       inboundRequestId(), 'plugins', async () => {
-        if (request.params.name === 'exec' && codeMode) {
-          const refused = reviewerRefusal('exec', false);
+        if (scripted) {
+          const refused = reviewerRefusal('exec', false, request.params.arguments, 'plugins');
           if (refused) return refused;
           const parsed = codeModeSchema.safeParse(request.params.arguments);
           return pluginManager.redactResult(parsed.success ? await runCode(parsed.data) : fail('INVALID_ARGUMENTS: exec requires a code string.')) as ToolResult;
         }
         return runPluginTool(request.params.name, request.params.arguments ?? {});
-      }, undefined, setupProfileId, undefined, !pluginReadOnly(request.params.name));
+      }, undefined, setupProfileId, undefined, scripted || !pluginReadOnly(request.params.name));
     return server.server.projectCallToolResult(result, tool?.outputSchema);
   });
   return tools.map(tool => ({ ...tool, description: tool.description ?? '' }));

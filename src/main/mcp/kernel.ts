@@ -930,11 +930,12 @@ async function dispatchTracked(
         name, surface, startedAt, identityWindow(REQUEST_ID_GRACE_MS), requestId)
     );
   }
-  // A preset can require exact attribution even for self-contained calls such as agents status.
-  // Give the page the same ingress window, not a second wait after a workspace hold.
+  // Core status and finish resolve their own caller. Spawn keeps its longer ingress deadline.
+  const agentAction = coreAgentAction(name, args, surface);
   if (!nested && requestId && !context.caller.conversationId && presetNeedsIdentity &&
-      hasRestrictedPresetWorkers() && !trustedProviderPrime(name, context.caller, surface)) {
-    const remaining = identityWindow(IDENTITY_EVIDENCE_MS - (Date.now() - startedAt));
+      !REVIEWER_AGENT_ACTIONS.has(agentAction) && hasRestrictedPresetWorkers() && !trustedProviderPrime(name, context.caller, surface)) {
+    const presetWindow = agentAction === 'spawn' ? SPAWN_EVIDENCE_MS : IDENTITY_EVIDENCE_MS;
+    const remaining = identityWindow(presetWindow - (Date.now() - startedAt));
     if (remaining > 0) setCallerConversation(context, await holdForPageEvidence('worker_preset',
       'Worker presets need a proven chat to select the applicable role.', name, surface, startedAt, remaining, requestId));
   }
@@ -1788,9 +1789,15 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
   };
 }
 
-function trustedProviderPrime(name: string, caller?: CallContext['caller'], surface?: SurfaceId): boolean {
+function coreAgentAction(name: string, args: unknown, surface: SurfaceId): string {
+  if (surface !== 'core' || name !== 'agents' || !args || typeof args !== 'object') return '';
+  const action = (args as { action?: unknown }).action;
+  return typeof action === 'string' ? action : '';
+}
+
+function trustedProviderPrime(name: string, caller: CallContext['caller'] | undefined, surface: SurfaceId): boolean {
   const key = caller?.providerSessionKey;
-  return (surface === undefined || surface === 'core') && name === 'agents' &&
+  return surface === 'core' && name === 'agents' &&
     validProviderSessionKey(key) && !providerSessionConflicting(key) &&
     agentFamiliesForCaller({ conversationId: null, sessionId: null, providerSessionKey: key, setupProfileId: caller?.setupProfileId }).length > 0;
 }
@@ -1812,18 +1819,18 @@ const REVIEWER_AGENT_ACTIONS = new Set(['status', 'finish']);
  * reads diffs and runs tests with them. They are not read-only, and the Settings row and AGENTS.md
  * say so rather than promising it. A call whose chat is not known is not a reviewer's.
  */
-export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown, surface?: SurfaceId): ToolResult | null {
+export function reviewerRefusal(name: string, readOnly: boolean, args: unknown, surface: SurfaceId): ToolResult | null {
   if (readOnly) return null;
   const call = currentCall();
   const conversationId = call?.caller.conversationId;
   // Late proof can impose role restrictions, not satisfy the identity requirement.
   const restrictionOwner = conversationId ?? call?.lateRestrictionOwner;
-  const action = name === 'agents' && args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined;
-  const what = name === 'agents' ? `agents${typeof action === 'string' ? ` action=${action}` : ''}` : name;
-
-  const coordination = name === 'agents' && typeof action === 'string' && REVIEWER_AGENT_ACTIONS.has(action);
+  const action = coreAgentAction(name, args, surface);
+  if (REVIEWER_AGENT_ACTIONS.has(action)) return null;
+  const what = action ? `agents action=${action}` : name;
+  const coreCommand = surface === 'core' && REVIEWER_TOOLS.has(name);
   const goalReviewer = isReviewerConversation(restrictionOwner);
-  if (goalReviewer && !REVIEWER_TOOLS.has(name) && !coordination) {
+  if (goalReviewer && !coreCommand) {
     logInfo(`goal review: ${what} refused in the reviewer's chat, which reviews and does not change files or start workers`);
     return fail(`TOOL_DISABLED: ${what} is not available to the Goal step reviewer: it reviews the step and may run commands such as tests, ` +
       'but it does not change files or start or message workers. Report what should change instead; the Goal chat makes the changes.');
@@ -1837,10 +1844,10 @@ export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown,
     );
   }
 
-  if (coordination || (conversationId && goalReviewer)) return null;
+  if (conversationId && goalReviewer) return null;
   const preset = workerPresetForConversation(restrictionOwner);
   if (!preset || preset === 'general') return null;
-  if (preset === 'test-runner' && REVIEWER_TOOLS.has(name)) return null;
+  if (preset === 'test-runner' && coreCommand) return null;
   logInfo(`agent preset ${preset}: ${what} refused because this role preset is restricted`);
   const article = preset === 'explorer' ? 'an' : 'a';
   return fail(
